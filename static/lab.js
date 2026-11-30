@@ -28,6 +28,22 @@
   }
   window.esc = esc;
 
+  function _safeJson(r) {
+    return r.text().then(function (txt) {
+      var parsed = null;
+      try {
+        parsed = txt ? JSON.parse(txt) : {};
+      } catch (_e) {
+        var snippet = String(txt || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+        parsed = {
+          success: false,
+          detail: 'Sunucu geçerli JSON döndürmedi (HTTP ' + r.status + (snippet ? (' — ' + snippet) : '') + '). Bulut zaman aşımı veya yeniden başlatma olabilir; lütfen tekrar deneyin.'
+        };
+      }
+      return { ok: r.ok, status: r.status, d: parsed || {} };
+    });
+  }
+
   function showAuthGate(msg) {
     var gate = document.getElementById('labAuthGate');
     var shell = document.getElementById('labAppShell');
@@ -663,7 +679,10 @@
         return;
       }
       window.authFetch('/api/lab/job/' + encodeURIComponent(jobId))
-        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (r) {
+          if (!r.ok) return null;
+          return r.text().then(function (t) { try { return t ? JSON.parse(t) : null; } catch (_e) { return null; } });
+        })
         .then(function (data) {
           if (!data || !data.success || !data.job) return;
           var j = data.job;
@@ -775,13 +794,15 @@
           voice: voiceVal,
           character_lock: charLockVal,
           image_base64: approvedImageUrl ? null : _studioVideoUploadedB64,
-          input_image_url: approvedImageUrl || null
+          input_image_url: approvedImageUrl || null,
+          async_job: workflow !== 'image_first_preview'
         }
       : {
           channel: channel,
           workflow: workflow,
           method: workflow,
           execution_mode: execMode,
+          async_job: workflow !== 'image_first_preview',
           style_preset: stylePreset,
           image_model: imageModel,
           i2v_model: i2vModel,
@@ -811,7 +832,7 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     })
-      .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+      .then(_safeJson)
       .then(function (res) {
         var data = res.d || {};
         var task = data.task || data;
@@ -830,6 +851,41 @@
         }
         if (task.output_url) {
           _renderVideoPlayer(task, tk);
+          return;
+        }
+        if (data.async_job || task.async_job || task.status === 'uretimde') {
+          if (badge) { badge.textContent = '⏳ Üretiliyor (%' + esc(task.progress_pct || 5) + ')'; badge.className = 'site-badge site-badge-auto'; }
+          if (stage) {
+            stage.innerHTML =
+              '<div style="text-align:center; padding:18px;">' +
+              '<strong>🎬 Gerçek AI Video Üretiliyor</strong>' +
+              '<p id="studioAsyncProgMsg" style="margin:8px 0; font-size:0.84rem; color:var(--site-accent);">' + esc(task.message || 'Sahneler sentezleniyor…') + '</p>' +
+              '<div style="height:8px; max-width:340px; margin:8px auto; background:rgba(148,163,184,0.2); border-radius:999px; overflow:hidden;">' +
+              '<div id="studioAsyncProgBar" style="height:100%; width:' + Math.max(5, Number(task.progress_pct || 5)) + '%; background:var(--site-accent); transition:width 0.4s ease;"></div>' +
+              '</div>' +
+              '<div style="font-size:0.74rem; color:var(--site-text-dim);">Bilet: <code>' + esc(task.job_id) + '</code> · Uzun (60 sn) videolar arka planda kesintisiz hazırlanır.</div>' +
+              '</div>';
+          }
+          window.pollLabJob(task.job_id, function (guncel) {
+            var liveTk = token();
+            var pct = Math.max(5, Math.min(100, Number(guncel.progress_pct || 10)));
+            if (badge && !guncel.output_url) badge.textContent = '⏳ Üretiliyor (%' + pct + ')';
+            var pMsg = document.getElementById('studioAsyncProgMsg');
+            var pBar = document.getElementById('studioAsyncProgBar');
+            if (pMsg && guncel.message) pMsg.textContent = guncel.message;
+            if (pBar) pBar.style.width = pct + '%';
+            if (guncel.output_url && guncel.status !== 'onizleme_hazir') {
+              _renderVideoPlayer(guncel, liveTk);
+            } else if (guncel.preview_image_url && guncel.status === 'onizleme_hazir') {
+              _renderPreviewApprove(guncel, i2vModel, liveTk);
+            }
+          }, function (errMsg) {
+            if (badge) { badge.textContent = '❌ Başarısız'; badge.className = 'site-badge site-badge-sim'; }
+            if (hud) hud.innerHTML += '<br><span style="color:var(--site-danger);">❌ ' + esc(errMsg) + '</span>';
+            if (stage) {
+              stage.innerHTML = '<div style="text-align:center; padding:16px; color:var(--site-danger);">❌ ' + esc(errMsg) + '</div>';
+            }
+          }, 180);
           return;
         }
         if (badge) badge.textContent = '⏳ GPU Kuyruğunda';
@@ -1234,7 +1290,7 @@
         })
       })
     })
-      .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+      .then(_safeJson)
       .then(function (res) {
         if (!res.ok || !res.d || !res.d.success || !res.d.job) {
           if (badge) badge.textContent = '❌ Birleştirme Hatası';

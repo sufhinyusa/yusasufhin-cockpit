@@ -699,6 +699,80 @@ def _append_job_record(job: Dict[str, Any]) -> None:
     except OSError as e:
         logger.error("[Jobs] İş kaydı yazılamadı (%s): %s", job.get("job_id"), e)
 
+
+def _update_job_fields(job_id: str, fields: Dict[str, Any]) -> None:
+    """Arka planda çalışan bir video işinin durum/ilerleme alanlarını atomik günceller."""
+    def _guncelle(veri: Dict[str, Any]) -> None:
+        for j in veri.get("jobs", []):
+            if _is_job(j, job_id):
+                j.update(fields)
+                return
+    try:
+        _update_jobs(_guncelle)
+    except OSError as e:
+        logger.debug("[Jobs] İş güncellemesi yazılamadı (%s): %s", job_id, e)
+
+
+def _launch_async_video_render(
+    job_id: str,
+    task_data: Dict[str, Any],
+    render_fn: Callable[[Callable[[int, str], None]], Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Uzun süreli gerçek AI I2V/60 sn render işlerini Render 100s HTTP zaman aşımına takılmadan arka planda yürütür."""
+    task_data["status"] = "uretimde"
+    task_data["gpu_durum"] = "calisiyor"
+    task_data["gpu_kuyruk"] = False
+    task_data["progress_pct"] = 5
+    task_data["async_job"] = True
+    task_data["message"] = "Gerçek AI video üretimi arka planda başlatıldı; ilerleme canlı güncelleniyor…"
+    _append_job_record(dict(task_data))
+
+    def _on_progress(pct: int, msg: str) -> None:
+        _update_job_fields(job_id, {
+            "status": "uretimde",
+            "gpu_durum": "calisiyor",
+            "progress_pct": max(1, min(98, int(pct))),
+            "message": str(msg)[:240],
+        })
+
+    def _bg_worker() -> None:
+        try:
+            res = render_fn(_on_progress)
+            if not res or not res.get("ok"):
+                err_txt = str((res or {}).get("error") or "Bulut video üretimi tamamlanamadı.")
+                _update_job_fields(job_id, {
+                    "status": "basarisiz",
+                    "gpu_durum": "basarisiz",
+                    "gpu_kuyruk": False,
+                    "progress_pct": 100,
+                    "error": err_txt,
+                    "message": err_txt,
+                    "preview_image_url": (res or {}).get("preview_image_url") or task_data.get("preview_image_url"),
+                })
+                return
+            job_copy = dict(task_data)
+            _finalize_instant_cloud_job(job_copy, res)
+            job_copy["stages"] = [
+                {"ad": "1. Stil & Prompt Kurgusu", "durum": "tamamlandi"},
+                {"ad": f"2. {'Gerçek I2V Canlandırma' if job_copy.get('video_difuzyonu') else 'Anında Bulut Kurgu'} ({job_copy.get('kaynak', 'cloud')})", "durum": "tamamlandi"},
+                {"ad": "3. FFmpeg Kalite & YouTube Paketi", "durum": "tamamlandi"},
+            ]
+            _update_job_fields(job_id, job_copy)
+        except Exception as exc:
+            err_txt = f"{type(exc).__name__}: {str(exc)[:220]}"
+            logger.error("[AsyncVideo] Arka plan render hatası (%s): %s", job_id, err_txt)
+            _update_job_fields(job_id, {
+                "status": "basarisiz",
+                "gpu_durum": "basarisiz",
+                "gpu_kuyruk": False,
+                "progress_pct": 100,
+                "error": err_txt,
+                "message": err_txt,
+            })
+
+    threading.Thread(target=_bg_worker, name=f"async-video-{job_id[-6:]}", daemon=True).start()
+    return task_data
+
 def _is_job(j: Dict[str, Any], job_id: str) -> bool:
     return j.get("job_id") == job_id or j.get("id") == job_id
 
@@ -2358,6 +2432,7 @@ def _run_instant_cloud_render_sync(
     scene_beats: Optional[List[Dict[str, Any]]] = None,
     playback_speed: float = 1.0,
     pace_mode: str = "constant",
+    progress_cb: Optional[Callable[[int, str], None]] = None,
 ) -> Dict[str, Any]:
     """GPU işçisi yokken gerçek YZ görseli, Wan 2.2 Lightning / LTX gerçek I2V canlandırma veya HyperFrames kurgu üretir.
 
@@ -2503,6 +2578,7 @@ def _run_instant_cloud_render_sync(
                 scene_beats=resolved_beats,
                 playback_speed=playback_speed,
                 pace_mode=pace_mode,
+                progress_cb=progress_cb,
             )
             if i2v_res.get("ok"):
                 res = i2v_res
@@ -2981,10 +3057,40 @@ async def generate_lab_video(req: Request):
             method not in ("vace_r2v", "flf2v")
             and (
                 method in ("hyperframes_motion", "product_launch")
-                or execution_mode == "instant_cloud"
+                or execution_mode in ("instant_cloud", "real_i2v")
                 or (execution_mode == "auto" and not _has_live_gpu_worker())
             )
         )
+        use_async = bool(body.get("async_job")) and method not in ("flux2_resim", "image_first_preview")
+        if aninda and use_async:
+            def _lab_bg(on_prog: Callable[[int, str], None]) -> Dict[str, Any]:
+                return _run_instant_cloud_render_sync(
+                    job_id=job_id,
+                    method=method,
+                    prompt=prompt,
+                    image_prompts=scene_prompts,
+                    motion_prompt=mot_prompt,
+                    aspect_ratio=aspect_ratio,
+                    style_preset=style_preset,
+                    camera_motion=camera_motion,
+                    duration_sec=sure_sn,
+                    source_url=source_url or None,
+                    execution_mode=execution_mode or "instant_cloud",
+                    character_lock=char_bible,
+                    seed=locked_seed,
+                    motion_intensity=motion_intensity,
+                    lighting=lighting,
+                    lens=lens,
+                    negative_prompt=neg_prompt,
+                    i2v_model=i2v_model,
+                    scene_beats=raw_scene_beats or None,
+                    playback_speed=playback_speed,
+                    pace_mode=pace_mode,
+                    progress_cb=on_prog,
+                )
+
+            _launch_async_video_render(job_id, job, _lab_bg)
+            return {"success": True, "async_job": True, "job_id": job_id, "task": job}
         if aninda:
             res = await run_in_threadpool(
                 lambda: _run_instant_cloud_render_sync(
@@ -4132,6 +4238,36 @@ async def studio_video_generate(req: Request):
                 or (execution_mode == "auto" and not _has_live_gpu_worker())
             )
         )
+        use_async = bool(body.get("async_job")) and method not in ("flux2_resim", "image_first_preview")
+        if aninda and use_async:
+            def _studio_bg(on_prog: Callable[[int, str], None]) -> Dict[str, Any]:
+                return _run_instant_cloud_render_sync(
+                    job_id=job_id,
+                    method=method,
+                    prompt=prompt,
+                    image_prompts=scene_prompts,
+                    motion_prompt=mot_prompt,
+                    aspect_ratio=aspect_ratio,
+                    style_preset=style_preset,
+                    camera_motion=camera_motion,
+                    duration_sec=sure_sn,
+                    source_url=source_url or None,
+                    execution_mode=execution_mode or "instant_cloud",
+                    character_lock=char_bible,
+                    seed=locked_seed,
+                    motion_intensity=motion_intensity,
+                    lighting=lighting,
+                    lens=lens,
+                    negative_prompt=neg_prompt,
+                    i2v_model=i2v_model,
+                    scene_beats=raw_scene_beats or None,
+                    playback_speed=playback_speed,
+                    pace_mode=pace_mode,
+                    progress_cb=on_prog,
+                )
+
+            _launch_async_video_render(job_id, task_data, _studio_bg)
+            return {"success": True, "async_job": True, "task": task_data}
         if aninda:
             res = await run_in_threadpool(
                 lambda: _run_instant_cloud_render_sync(
@@ -4886,6 +5022,34 @@ async def burc_video_generate(req: Request):
         or execution_mode in ("instant_cloud", "camera_motion_only")
         or (execution_mode in ("auto", "real_i2v") and not _has_live_gpu_worker())
     )
+    use_async_burc = bool(body.get("async_job")) and yontem != "flux2_resim"
+    if aninda and use_async_burc:
+        def _burc_bg(on_prog: Callable[[int, str], None]) -> Dict[str, Any]:
+            return _run_instant_cloud_render_sync(
+                job_id=job_id,
+                method=yontem if yontem != "burc_video" else "hyperframes_motion",
+                prompt=metin,
+                image_prompts=scene_prompts,
+                motion_prompt=job["motion_prompt"],
+                aspect_ratio=job["aspect_ratio"],
+                style_preset=burc_stili,
+                camera_motion=camera_motion,
+                duration_sec=sure_sn,
+                execution_mode=execution_mode or "instant_cloud",
+                i2v_model=i2v_model,
+                playback_speed=playback_speed,
+                pace_mode=pace_mode,
+                progress_cb=on_prog,
+            )
+
+        _launch_async_video_render(job_id, job, _burc_bg)
+        return {
+            "success": True,
+            "async_job": True,
+            "job_id": job_id,
+            "task": job,
+            "burc": {"kod": job["burc_kodu"], "ad": job["burc_adi"], "simge": job["burc_simge"]},
+        }
     if aninda:
         res = await run_in_threadpool(
             lambda: _run_instant_cloud_render_sync(

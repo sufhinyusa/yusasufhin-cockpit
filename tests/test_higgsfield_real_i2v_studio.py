@@ -453,3 +453,85 @@ def test_07_ffmpeg_concat_speed_and_api_playback_speed_roundtrip(tmp_path, monke
     assert task["playback_speed"] == 1.25
     assert task["pace_mode"] == "constant"
 
+
+def test_08_async_video_job_returns_immediately_and_updates_progress(tmp_path, monkeypatch):
+    """60 sn gerçek AI video isteği Render 100s HTTP zaman aşımına takılmadan arka planda çalışır."""
+    import time
+    import main as app_main
+
+    monkeypatch.setenv("GATEWAY_PIN", "784321")
+    monkeypatch.setattr(app_main, "MEDIA_DIR", tmp_path / "media")
+    monkeypatch.setattr(app_main, "DATA_DIR", tmp_path / "data")
+    (tmp_path / "media").mkdir(exist_ok=True)
+    (tmp_path / "data").mkdir(exist_ok=True)
+
+    prog_seen = []
+
+    def _fake_render_sync(**kwargs):
+        cb = kwargs.get("progress_cb")
+        if callable(cb):
+            cb(35, "Sahne 3/8 (Wan 2.2) üretiliyor…")
+            prog_seen.append(35)
+        mp4 = tmp_path / "media" / f"{kwargs['job_id']}.mp4"
+        _make_sample_mp4(mp4, dur=1.2)
+        return {
+            "ok": True,
+            "status": "tamamlandi",
+            "progress_pct": 100,
+            "output_url": f"/api/media/file?path={mp4.name}",
+            "download_url": f"/api/media/file?path={mp4.name}&download=1",
+            "simulasyon": False,
+            "video_difuzyonu": True,
+            "kaynak": "wan2.2-i2v-14b-lightning [BULUT]",
+            "duration_sec": 60.0,
+            "segments": 8,
+            "playback_speed": kwargs.get("playback_speed", 1.0),
+            "pace_mode": kwargs.get("pace_mode", "constant"),
+        }
+
+    monkeypatch.setattr(app_main, "_run_instant_cloud_render_sync", _fake_render_sync)
+
+    client = TestClient(app_main.app)
+    tok = client.post("/api/auth/verify_pin", json={"pin": "784321"}).json()["token"]
+    resp = client.post(
+        "/api/studio/video/generate",
+        headers={"Authorization": f"Bearer {tok}"},
+        json={
+            "prompt": "Karakter 60 sn boyunca sabit hızla yürüyor",
+            "workflow": "wan_i2v",
+            "execution_mode": "real_i2v",
+            "async_job": True,
+            "aspect_ratio": "16:9",
+            "duration": 60,
+            "playback_speed": 1.0,
+            "pace_mode": "constant",
+            "image_base64": _png_b64(),
+            "voice": "none",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["success"] is True
+    assert body["async_job"] is True
+    jid = body["task"]["job_id"]
+
+    # Arka plan işinin tamamlanmasını bekle (en fazla 5 sn)
+    final_job = None
+    for _ in range(50):
+        st = client.get(f"/api/lab/job/{jid}", headers={"Authorization": f"Bearer {tok}"})
+        assert st.status_code == 200
+        j = st.json()["job"]
+        if j.get("status") == "tamamlandi" and j.get("output_url"):
+            final_job = j
+            break
+        time.sleep(0.05)
+
+    assert final_job is not None, "Arka plan video işi tamamlanmadı"
+    assert final_job["duration_sec"] == 60.0
+    assert final_job["segments"] == 8
+    assert prog_seen == [35]
+
+    lab_js = (ROOT / "static" / "lab.js").read_text(encoding="utf-8")
+    assert "_safeJson" in lab_js and "async_job" in lab_js
+
+

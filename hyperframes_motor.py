@@ -1025,6 +1025,7 @@ def cloud_real_i2v_animate(
     scene_beats: Optional[List[Dict[str, Any]]] = None,
     playback_speed: float = 1.0,
     pace_mode: str = "constant",
+    progress_cb: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Onaylı görselleri gerçek AI video difüzyonuyla canlandırır (Wan 2.2 I2V-14B Lightning [BULUT] → LTX-Video yedek).
 
@@ -1100,6 +1101,15 @@ def cloud_real_i2v_animate(
                 client = Client(space_id, token=tok, verbose=False)
                 aktif_gorsel = _prepare_aspect_image(src, work_dir / f"{engine_key}_start.png", w, h)
                 for seg_idx, beat in enumerate(beats):
+                    if callable(progress_cb):
+                        try:
+                            pct = min(85, 10 + int((seg_idx / max(1, len(beats))) * 75))
+                            progress_cb(
+                                pct,
+                                f"Sahne {seg_idx + 1}/{len(beats)} ({'Wan 2.2' if engine_key == 'wan22' else 'LTX-Video'}) üretiliyor…",
+                            )
+                        except Exception:
+                            pass
                     if beat.get("image_path") is not None and seg_idx > 0:
                         aktif_gorsel = _prepare_aspect_image(
                             beat["image_path"], work_dir / f"{engine_key}_beat_{seg_idx}.png", w, h
@@ -1174,6 +1184,11 @@ def cloud_real_i2v_animate(
             if not segment_mp4s:
                 continue
 
+            if callable(progress_cb):
+                try:
+                    progress_cb(90, f"{len(segment_mp4s)} sahne sabit {sp:.2f}x akış hızıyla birleştiriliyor (FFmpeg)…")
+                except Exception:
+                    pass
             total_planned = sum(
                 float(b.get("target_output_sec") or (float(b["duration_sec"]) / sp))
                 for b in beats[:len(segment_mp4s)]
