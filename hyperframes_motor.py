@@ -1063,6 +1063,49 @@ def _plan_i2v_beats(
     return plan
 
 
+def _is_zerogpu_quota_error(err: Any) -> bool:
+    low = str(err or "").lower()
+    return any(k in low for k in ("zerogpu", "exceeded your free", "gpu quota", "quota", "429", "too many requests"))
+
+
+def _collect_hf_tokens(data_dir: Optional[Path] = None) -> List[Tuple[str, str]]:
+    """Panel + ortam + yerel .env kaynaklarından tüm HF_TOKEN hesaplarını şelale düzeninde toplar."""
+    import ai_video_montaj as _avm
+
+    raw_entries: List[Tuple[str, str]] = []
+    seen: set = set()
+    try:
+        from api_waterfall import collect_provider_keys, get_key_health
+    except Exception:
+        collect_provider_keys = None
+        get_key_health = None
+
+    if collect_provider_keys is not None:
+        for pref in ("HF_TOKEN", "HUGGINGFACE_TOKEN"):
+            for lbl, val in collect_provider_keys(pref, data_dir=data_dir):
+                if val and val not in seen:
+                    seen.add(val)
+                    raw_entries.append((lbl, val))
+
+    fallback_tok = _avm._hf_token()
+    if fallback_tok and fallback_tok not in seen:
+        seen.add(fallback_tok)
+        raw_entries.append(("HF_TOKEN", fallback_tok))
+
+    if get_key_health is None or len(raw_entries) <= 1:
+        return raw_entries
+
+    healthy: List[Tuple[str, str]] = []
+    cooldown: List[Tuple[str, str]] = []
+    for lbl, val in raw_entries:
+        ok, state, _ = get_key_health(val)
+        if ok:
+            healthy.append((lbl, val))
+        elif state not in ("leaked", "invalid"):
+            cooldown.append((lbl, val))
+    return healthy + cooldown
+
+
 def cloud_real_i2v_animate(
     image_path: Path,
     hedef_mp4: Path,
@@ -1085,30 +1128,32 @@ def cloud_real_i2v_animate(
     playback_speed: float = 1.0,
     pace_mode: str = "constant",
     progress_cb: Optional[Any] = None,
+    data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Onaylı görselleri gerçek AI video difüzyonuyla canlandırır (Wan 2.2 I2V-14B Lightning [BULUT] → LTX-Video yedek).
 
     Desteklenen Higgsfield yetenekleri:
+      * Çoklu hesap `HF_TOKEN` Şelalesi (bir hesapta ZeroGPU kotası dolunca otomatik sonraki hesaba geçer)
       * 9:16 / 16:9 / 1:1 / 4:5 / 21:9 en-boy oranı çerçeveleme
       * 14 kamera hareketi + hareket şiddeti + ışık + lens direktifleri
       * İlk → Son kare geçişi (`end_image_path` → Wan 2.2 `last_image`)
-      * Çoklu ara sahne / sahne değişimi (`scene_beats`) ve son-kare zincirleme (30 sn'ye kadar)
+      * Çoklu ara sahne / sahne değişimi (`scene_beats`) ve sabit akış hızlı son-kare zincirleme (180 sn'ye kadar)
     """
     src = Path(image_path)
     out = Path(hedef_mp4)
     if not src.is_file():
         return {"ok": False, "error": "Kaynak görsel bulunamadı."}
-    if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("HF_TOKEN"):
-        return {"ok": False, "error": "Pytest ortamında HF_TOKEN olmadan ZeroGPU I2V atlandı."}
 
     try:
         from gradio_client import Client, handle_file
-        import ai_video_montaj as _avm
+        from api_waterfall import get_key_health, mark_key_failure, mark_key_success
     except Exception as e:
         return {"ok": False, "error": f"Gradio I2V istemcisi yüklenemedi: {type(e).__name__}"}
 
-    tok = _avm._hf_token()
-    if not tok:
+    token_pool = _collect_hf_tokens(data_dir=data_dir)
+    if not token_pool:
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return {"ok": False, "error": "Pytest ortamında HF_TOKEN olmadan ZeroGPU I2V atlandı."}
         return {"ok": False, "error": "Bulut gerçek AI video üretimi için HF_TOKEN gerekli."}
 
     w, h = _cozunurluk(aspect_ratio)
@@ -1141,6 +1186,88 @@ def cloud_real_i2v_animate(
     work_dir = Path(tempfile.mkdtemp(prefix="i2v_real_"))
     gradio_tmp_paths: List[Path] = []
     hatalar: List[str] = []
+    clients_cache: Dict[Tuple[str, str], Any] = {}
+    used_token_labels: List[str] = []
+    any_quota_err = False
+
+    def _get_gradio_client(space_id: str, lbl: str, tok_val: str) -> Any:
+        ck = (space_id, lbl)
+        if ck not in clients_cache:
+            clients_cache[ck] = Client(space_id, token=tok_val, verbose=False)
+        return clients_cache[ck]
+
+    def _call_space_waterfall(
+        eng_k: str,
+        sp_id: str,
+        max_s: float,
+        img_p: Path,
+        end_p: Optional[Path],
+        b_prompt: str,
+        b_dur: float,
+        b_seed: int,
+    ) -> Tuple[Path, str]:
+        nonlocal any_quota_err
+        healthy_toks: List[Tuple[str, str]] = []
+        fallback_toks: List[Tuple[str, str]] = []
+        for lbl, tval in token_pool:
+            ok_h, st_h, _ = get_key_health(tval)
+            if ok_h:
+                healthy_toks.append((lbl, tval))
+            elif st_h not in ("leaked", "invalid"):
+                fallback_toks.append((lbl, tval))
+        order = healthy_toks if healthy_toks else fallback_toks[:1]
+        if not order:
+            raise RuntimeError("Tüm HF_TOKEN hesapları geçersiz veya soğumada.")
+
+        last_exc: Optional[Exception] = None
+        for idx_t, (lbl, tval) in enumerate(order):
+            try:
+                cl = _get_gradio_client(sp_id, lbl, tval)
+                if eng_k == "wan22":
+                    gp_out = _wan22_lightning_i2v_segment(
+                        client=cl,
+                        handle_file_fn=handle_file,
+                        image_path=img_p,
+                        end_image_path=end_p,
+                        prompt=b_prompt,
+                        negative_prompt=eff_neg,
+                        duration_sec=min(max_s, b_dur),
+                        seed=b_seed,
+                    )
+                else:
+                    gp_out = _ltx_distilled_i2v_segment(
+                        client=cl,
+                        handle_file_fn=handle_file,
+                        image_path=img_p,
+                        prompt=b_prompt,
+                        negative_prompt=eff_neg,
+                        duration_sec=min(max_s, b_dur),
+                        lw=lw,
+                        lh=lh,
+                        seed=b_seed,
+                    )
+                mark_key_success(tval)
+                if lbl not in used_token_labels:
+                    used_token_labels.append(lbl)
+                return gp_out, lbl
+            except Exception as t_err:
+                last_exc = t_err
+                is_q = _is_zerogpu_quota_error(t_err)
+                if is_q:
+                    any_quota_err = True
+                mark_key_failure(tval, 429 if is_q else None, str(t_err))
+                clients_cache.pop((sp_id, lbl), None)
+                if idx_t + 1 < len(order) and callable(progress_cb):
+                    try:
+                        progress_cb(
+                            12,
+                            f"{lbl} ZeroGPU kotası doldu → sonraki HF hesabına ({order[idx_t + 1][0]}) geçiliyor…",
+                        )
+                    except Exception:
+                        pass
+                continue
+        raise last_exc or RuntimeError(f"{eng_k} tüm HF hesaplarında başarısız.")
+
     try:
         for engine_key, space_id, max_seg in motor_sirasi:
             beats = _plan_i2v_beats(
@@ -1156,13 +1283,11 @@ def cloud_real_i2v_animate(
             )
             segment_mp4s: List[Path] = []
             chain_warning = ""
-            backup_client: Any = None
             backup_key, backup_space, backup_max_seg = (
                 ("ltx", LTX_DISTILLED_SPACE, 5.0) if engine_key == "wan22" else ("wan22", WAN22_LIGHTNING_SPACE, 8.0)
             )
             used_backup_midchain = False
             try:
-                client = Client(space_id, token=tok, verbose=False)
                 aktif_gorsel = _prepare_aspect_image(src, work_dir / f"{engine_key}_start.png", w, h)
                 for seg_idx, beat in enumerate(beats):
                     if callable(progress_cb):
@@ -1195,58 +1320,30 @@ def cloud_real_i2v_animate(
                         is_continuation=bool(beat.get("is_continuation")),
                     )
                     try:
-                        if engine_key == "wan22":
-                            gp = _wan22_lightning_i2v_segment(
-                                client=client,
-                                handle_file_fn=handle_file,
-                                image_path=aktif_gorsel,
-                                end_image_path=end_framed,
-                                prompt=beat_prompt,
-                                negative_prompt=eff_neg,
-                                duration_sec=beat["duration_sec"],
-                                seed=int(seed or 42) + seg_idx,
-                            )
-                        else:
-                            gp = _ltx_distilled_i2v_segment(
-                                client=client,
-                                handle_file_fn=handle_file,
-                                image_path=aktif_gorsel,
-                                prompt=beat_prompt,
-                                negative_prompt=eff_neg,
-                                duration_sec=beat["duration_sec"],
-                                lw=lw,
-                                lh=lh,
-                                seed=int(seed or 42) + seg_idx,
-                            )
+                        gp, _used_lbl = _call_space_waterfall(
+                            engine_key,
+                            space_id,
+                            max_seg,
+                            aktif_gorsel,
+                            end_framed,
+                            beat_prompt,
+                            beat["duration_sec"],
+                            int(seed or 42) + seg_idx,
+                        )
                     except Exception as seg_err:
-                        # Uzun (60-180 sn) zincirde birincil Space kotaya takılırsa yedek Space ile kesintisiz devam et
+                        # Uzun (60-180 sn) zincirde birincil Space tüm hesaplarda kotaya takılırsa yedek Space ile devam et
                         if segment_mp4s:
                             try:
-                                if backup_client is None:
-                                    backup_client = Client(backup_space, token=tok, verbose=False)
-                                if backup_key == "wan22":
-                                    gp = _wan22_lightning_i2v_segment(
-                                        client=backup_client,
-                                        handle_file_fn=handle_file,
-                                        image_path=aktif_gorsel,
-                                        end_image_path=end_framed,
-                                        prompt=beat_prompt,
-                                        negative_prompt=eff_neg,
-                                        duration_sec=min(backup_max_seg, beat["duration_sec"]),
-                                        seed=int(seed or 42) + seg_idx,
-                                    )
-                                else:
-                                    gp = _ltx_distilled_i2v_segment(
-                                        client=backup_client,
-                                        handle_file_fn=handle_file,
-                                        image_path=aktif_gorsel,
-                                        prompt=beat_prompt,
-                                        negative_prompt=eff_neg,
-                                        duration_sec=min(backup_max_seg, beat["duration_sec"]),
-                                        lw=lw,
-                                        lh=lh,
-                                        seed=int(seed or 42) + seg_idx,
-                                    )
+                                gp, _used_lbl = _call_space_waterfall(
+                                    backup_key,
+                                    backup_space,
+                                    backup_max_seg,
+                                    aktif_gorsel,
+                                    end_framed,
+                                    beat_prompt,
+                                    beat["duration_sec"],
+                                    int(seed or 42) + seg_idx,
+                                )
                                 used_backup_midchain = True
                             except Exception:
                                 chain_warning = (
@@ -1385,15 +1482,28 @@ def cloud_real_i2v_animate(
                 "segments": len(segment_mp4s),
                 "motion_score": mscore,
                 "duration_warning": chain_warning or None,
+                "used_hf_accounts": used_token_labels,
                 "kalite": kalite,
                 "simulasyon": False,
                 "video_difuzyonu": True,
                 "kaynak": kaynak_ad,
             }
 
+        quota_hint = (
+            f" ({len(token_pool)} HF hesabı denendi — ücretsiz ZeroGPU günlük kotası doldu; "
+            "kotasız üretim için [YEREL] Mac modelini seçin veya API Şelalesi'ne ek HF_TOKEN ekleyin.)"
+            if any_quota_err
+            else ""
+        )
         return {
             "ok": False,
-            "error": "Bulut gerçek I2V motorları (Wan 2.2 Lightning / LTX-Video) yanıt vermedi → " + " | ".join(hatalar),
+            "quota_exhausted": any_quota_err,
+            "tried_hf_accounts": len(token_pool),
+            "error": (
+                "Bulut gerçek I2V motorları (Wan 2.2 Lightning / LTX-Video) yanıt vermedi → "
+                + " | ".join(hatalar)
+                + quota_hint
+            ),
         }
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)

@@ -623,4 +623,224 @@ def test_09_real_60s_90s_and_180s_production_and_mixed_engine_failover(tmp_path,
     assert "_compressImageFileToDataUrl" in lab_js and "_authFetchWithRetry" in lab_js
 
 
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg kurulu değil")
+def test_10_honest_model_routing_mac_local_and_gpu_never_hit_zerogpu(authed_client, tmp_path, monkeypatch):
+    """[YEREL] ve [GPU] modelleri ASLA gizlice HuggingFace ZeroGPU'ya düşmez; Mac yerel işçi köprü sırrıyla claim+upload yapar."""
+    import hyperframes_motor as hf
+
+    client, headers, main_mod = authed_client
+    monkeypatch.setenv("BRIDGE_SECRET", "test_bridge_secret_xyz987")
+
+    zerogpu_calls = {"n": 0}
+
+    def _forbidden_zerogpu(*a, **kw):
+        zerogpu_calls["n"] += 1
+        raise AssertionError("ZeroGPU çağrılmamalıydı!")
+
+    monkeypatch.setattr(hf, "cloud_real_i2v_animate", _forbidden_zerogpu)
+
+    # 1. [YEREL] ltx-2.5-mlx → mac_local kuyruğu (ZeroGPU = 0 çağrı!)
+    r_ltx = client.post("/api/studio/video/generate", json={
+        "workflow": "image_then_i2v",
+        "execution_mode": "real_i2v",
+        "aspect_ratio": "9:16",
+        "duration": 60,
+        "i2v_model": "ltx-2.5-mlx",
+        "voice": "none",
+        "prompt": "Büyülü antik kütüphanede parlayan minik 3D robot",
+    }, headers=headers)
+    assert r_ltx.status_code == 200, r_ltx.text
+    t_ltx = r_ltx.json()["task"]
+    assert t_ltx["render_target"] == "mac_local"
+    assert t_ltx["execution_backend"] == "mac_local"
+    assert t_ltx["gpu_kuyruk"] is True
+    assert zerogpu_calls["n"] == 0
+
+    # 2. [YEREL] wan2.2-ti2v-5b → mac_local kuyruğu (ZeroGPU = 0 çağrı!)
+    r_wan5 = client.post("/api/studio/video/generate", json={
+        "workflow": "image_then_i2v",
+        "execution_mode": "real_i2v",
+        "aspect_ratio": "9:16",
+        "duration": 60,
+        "i2v_model": "wan2.2-ti2v-5b",
+        "voice": "none",
+        "prompt": "Antik kütüphanede meraklı baykuş",
+    }, headers=headers)
+    assert r_wan5.status_code == 200
+    t_wan5 = r_wan5.json()["task"]
+    assert t_wan5["render_target"] == "mac_local"
+    assert t_wan5["gpu_kuyruk"] is True
+    assert zerogpu_calls["n"] == 0
+
+    # 3. [GPU] wan2.1-i2v-14b → kaggle_32gb kuyruğu (ZeroGPU = 0 çağrı!)
+    r_gpu = client.post("/api/studio/video/generate", json={
+        "workflow": "image_then_i2v",
+        "execution_mode": "real_i2v",
+        "aspect_ratio": "9:16",
+        "duration": 60,
+        "i2v_model": "wan2.1-i2v-14b",
+        "voice": "none",
+        "prompt": "Sinematik şövalye yürüyüşü",
+    }, headers=headers)
+    assert r_gpu.status_code == 200
+    t_gpu = r_gpu.json()["task"]
+    assert t_gpu["render_target"] == "kaggle_32gb"
+    assert t_gpu["execution_backend"] == "gpu_worker"
+    assert t_gpu["gpu_kuyruk"] is True
+    assert zerogpu_calls["n"] == 0
+
+    # 4. Kaggle CUDA işçisi (hedefsiz) mac_local işini ÇALMAMALI, yalnızca wan2.1-i2v-14b işini almalı!
+    w_headers = {"X-Worker-Key": main_mod.get_worker_key()}
+    c_kag = client.get("/api/worker/claim?worker_id=kaggle_t4_1", headers=w_headers).json()
+    assert c_kag["job"] is not None
+    assert c_kag["job"]["job_id"] == t_gpu["job_id"]
+
+    # 5. Mac Yerel İşçisi X-Fabrika-Bridge-Secret ile heartbeat + target=mac_local claim + progress + upload yapabilmeli!
+    mac_headers = {"X-Fabrika-Bridge-Secret": "test_bridge_secret_xyz987"}
+    hb = client.post("/api/worker/heartbeat", json={
+        "worker_id": "mac_m1_pro",
+        "worker_type": "mac_local",
+        "gpu_name": "Apple M1 Pro (32 GB)",
+        "vram_gb": 32.0,
+        "status": "idle",
+    }, headers=mac_headers)
+    assert hb.status_code == 200
+
+    st = client.get("/api/gpu/cluster/status", headers=headers).json()["status"]
+    assert st["mac_local_connected"] is True
+    assert st["mac_workers_count"] == 1
+
+    c_mac = client.get("/api/worker/claim?worker_id=mac_m1_pro&target=mac_local", headers=mac_headers).json()
+    assert c_mac["job"] is not None
+    assert c_mac["job"]["job_id"] == t_ltx["job_id"]
+    assert "Mac Yerel" in c_mac["job"]["status"]
+
+    pr = client.post("/api/worker/progress", json={
+        "job_id": t_ltx["job_id"],
+        "progress_pct": 55,
+        "stage": "🍎 Mac M1 Pro · Sahne 4/8 üretiliyor…",
+    }, headers=mac_headers)
+    assert pr.status_code == 200
+
+    sample_mp4 = tmp_path / "mac_done.mp4"
+    _make_sample_mp4(sample_mp4, w=448, h=768, dur=2.0)
+    with sample_mp4.open("rb") as fh:
+        up = client.post(
+            "/api/worker/upload",
+            data={"job_id": t_ltx["job_id"], "media_type": "video", "engine_label": "🍎 LTX-2.5 MLX [Mac Yerel]"},
+            files={"file": (f"{t_ltx['job_id']}.mp4", fh, "video/mp4")},
+            headers=mac_headers,
+        )
+    assert up.status_code == 200, up.text
+    j_done = client.get(f"/api/lab/job/{t_ltx['job_id']}", headers=headers).json()["job"]
+    assert j_done["output_url"] is not None
+    assert j_done["video_difuzyonu"] is True and j_done["simulasyon"] is False
+    assert "Mac Yerel" in j_done["status"]
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg kurulu değil")
+def test_11_hf_token_waterfall_midchain_rotation_and_panel_config(authed_client, tmp_path, monkeypatch):
+    """Çoklu HF_TOKEN şelalesi panelden kaydedilir, 1. hesap ZeroGPU kotası dolunca otomatik 2. hesaba geçer."""
+    import api_waterfall as aw
+    import hyperframes_motor as hfm
+
+    client, headers, main_mod = authed_client
+    aw.reset_all_health()
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_TOKEN", raising=False)
+    monkeypatch.setattr(main_mod, "get_secret_from_env", lambda _k: None)
+
+    # 1. Panel üzerinden 2 adet HF_TOKEN kaydet (0600) ve şelale özetinde ham anahtar sızmadığını doğrula
+    r_cfg = client.post(
+        "/api/music/config",
+        json={"HF_TOKEN": "hf_depleted_secret_1\nhf_healthy_secret_2", "append": False},
+        headers=headers,
+    )
+    assert r_cfg.status_code == 200, r_cfg.text
+    wf = r_cfg.json()["waterfall"]["providers"]["HF_TOKEN"]
+    assert wf["total_keys"] == 2 and wf["healthy_keys"] == 2
+    assert "hf_depleted_secret_1" not in r_cfg.text and "hf_healthy_secret_2" not in r_cfg.text
+
+    src = tmp_path / "wf_start.png"
+    Image.new("RGB", (640, 360), (40, 120, 180)).save(src)
+
+    tried_tokens = []
+
+    class _RotatingFakeClient:
+        def __init__(self, space_id, token=None, verbose=False):
+            self.space_id = space_id
+            self.token = token
+
+        def predict(self, **kwargs):
+            tried_tokens.append((self.space_id, self.token))
+            if self.token == "hf_depleted_secret_1":
+                raise RuntimeError(
+                    "AppError: You have exceeded your free ZeroGPU quota (80s requested vs. 23s left). Try again in 8:24:20."
+                )
+            seg = tmp_path / f"rot_{len(tried_tokens)}.mp4"
+            _make_sample_mp4(seg, w=320, h=180, dur=float(kwargs.get("duration_seconds") or 4.0))
+            return ({"video": str(seg)}, str(seg), 42)
+
+    monkeypatch.setitem(sys.modules, "gradio_client", types.SimpleNamespace(Client=_RotatingFakeClient, handle_file=lambda p: p))
+
+    out_mp4 = tmp_path / "waterfall_ok.mp4"
+    res = hfm.cloud_real_i2v_animate(
+        src, out_mp4, prompt="karakter sabit hızla yürüyor",
+        aspect_ratio="16:9", duration_sec=14.0, data_dir=main_mod.DATA_DIR,
+    )
+    assert res["ok"] is True, res
+    assert res["segments"] == 2
+    assert res["used_hf_accounts"] == ["panel#2"]
+    # 1. token sadece 1 kez denenip soğumaya alınmalı, 2. segment doğrudan 2. tokene gitmeli!
+    depleted_hits = [t for _, t in tried_tokens if t == "hf_depleted_secret_1"]
+    healthy_hits = [t for _, t in tried_tokens if t == "hf_healthy_secret_2"]
+    assert len(depleted_hits) == 1
+    assert len(healthy_hits) == 2
+
+    # 2. Tüm hesaplar ZeroGPU kotasına takılırsa quota_exhausted=True ve dürüst mesaj dönmeli
+    aw.reset_all_health()
+
+    class _AllDepletedClient:
+        def __init__(self, space_id, token=None, verbose=False):
+            self.token = token
+
+        def predict(self, **kwargs):
+            raise RuntimeError("AppError: You have exceeded your free ZeroGPU quota (80s requested vs. 3s left).")
+
+    monkeypatch.setitem(sys.modules, "gradio_client", types.SimpleNamespace(Client=_AllDepletedClient, handle_file=lambda p: p))
+    res_fail = hfm.cloud_real_i2v_animate(
+        src, tmp_path / "fail.mp4", prompt="test", aspect_ratio="16:9", duration_sec=5.0, data_dir=main_mod.DATA_DIR
+    )
+    assert res_fail["ok"] is False
+    assert res_fail["quota_exhausted"] is True
+    assert res_fail["tried_hf_accounts"] == 2
+    assert "YEREL" in res_fail["error"] or "HF_TOKEN" in res_fail["error"]
+    aw.reset_all_health()
+
+
+def test_12_mac_worker_dry_check_and_ui_waterfall_controls():
+    """mac_video_worker --dry-check temiz çalışır; lab.html/lab.js/admin_portal.js sözdizimi ve yeni kontroller eksiksiz."""
+    lab_html = (ROOT / "static" / "lab.html").read_text(encoding="utf-8")
+    lab_js = (ROOT / "static" / "lab.js").read_text(encoding="utf-8")
+    admin_js = (ROOT / "static" / "admin_portal.js").read_text(encoding="utf-8")
+
+    assert "videoModelRouteHint" in lab_html
+    assert "musicKeyHfToken" in lab_html
+    assert "switchModelAndRetry" in lab_js and "openHfWaterfallPanel" in lab_js and "updateVideoModelRouteHint" in lab_js
+    assert "HF_TOKEN: 'musicKeyHfToken'" in admin_js
+
+    if shutil.which("node"):
+        for js_file in ("lab.js", "admin_portal.js"):
+            chk = subprocess.run(["node", "--check", str(ROOT / "static" / js_file)], capture_output=True, text=True, timeout=15)
+            assert chk.returncode == 0, f"{js_file} sözdizimi hatası: {chk.stderr}"
+
+    chk_w = subprocess.run(
+        [sys.executable, str(ROOT / "mac_video_worker.py"), "--dry-check"],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert chk_w.returncode == 0, chk_w.stderr
+    assert "Donanım" in chk_w.stdout
+
+
+
 

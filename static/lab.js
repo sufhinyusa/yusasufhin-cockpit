@@ -8,6 +8,10 @@
 
   var TOKEN_KEY = 'fabrika_token';
   var _liveGpuWorkersCount = 0;
+  var _liveMacWorkersCount = 0;
+  var _liveCloudGpuWorkersCount = 0;
+  var _hfHealthyKeysCount = 0;
+  var _hfTotalKeysCount = 0;
   var _studioCatalogCache = null;
   var _studioVideoUploadedB64 = null;
   var _burcCatalogLoaded = false;
@@ -610,7 +614,62 @@
       wfSel.addEventListener('change', syncWf);
       syncWf();
     }
+    var modelSel = document.getElementById('videoI2vModelSelect');
+    if (modelSel && !modelSel.getAttribute('data-bound')) {
+      modelSel.setAttribute('data-bound', '1');
+      modelSel.addEventListener('change', function () {
+        if (window.updateVideoModelRouteHint) window.updateVideoModelRouteHint();
+      });
+      if (window.updateVideoModelRouteHint) window.updateVideoModelRouteHint();
+    }
   }
+
+  window.updateVideoModelRouteHint = function () {
+    var hint = document.getElementById('videoModelRouteHint');
+    var sel = document.getElementById('videoI2vModelSelect');
+    if (!hint || !sel) return;
+    var m = (sel.value || '').toLowerCase();
+    var isLocal = (m === 'ltx-2.5-mlx' || m === 'wan2.2-ti2v-5b');
+    var isCloud = (m === 'wan2.2-i2v-14b-lightning' || m === 'ltx-video');
+    if (isLocal) {
+      var macTxt = _liveMacWorkersCount > 0
+        ? '<strong style="color:var(--site-accent);">🟢 Mac Yerel İşçi Çevrimiçi</strong> — Doğrudan bilgisayarınızda kotasız/sınırsız üretilecek.'
+        : '<strong>⚪ Mac Yerel İşçi Çevrimdışı</strong> — HF ZeroGPU kotası kullanmaz; Mac\'te <code>mac_video_worker.py</code> açılınca otomatik işlenir.';
+      hint.innerHTML = '🍎 <strong>Yerel Apple Silicon Modu</strong> (0 ZeroGPU kotası · 60–180 sn): ' + macTxt;
+    } else if (isCloud) {
+      var wfInfo = _hfTotalKeysCount > 0
+        ? ('<strong>' + _hfHealthyKeysCount + '/' + _hfTotalKeysCount + ' aktif HF hesabı</strong>')
+        : 'HF_TOKEN şelalesi';
+      hint.innerHTML = '☁️ <strong>Bulut ZeroGPU Şelalesi</strong> (' + wfInfo + ' · ücretsiz ~300 sn/hesap/gün). Uzun/kotasız video için <strong>🍎 Mac Yerel</strong> seçin veya API Şelalesi\'ne ek <code>HF_TOKEN</code> ekleyin.';
+    } else {
+      var gpuTxt = _liveCloudGpuWorkersCount > 0
+        ? '<strong style="color:var(--site-accent);">🟢 Kaggle/Colab GPU Bağlı</strong> — Görev doğrudan GPU işçisine aktarılacak.'
+        : '<strong>📦 Kaggle/Colab GPU Kuyruğu</strong> — HF ZeroGPU kullanmaz; <code>gpu_worker.py</code> bağlandığında işlenir (hemen üretim için <strong>🍎 Mac Yerel</strong> seçebilirsiniz).';
+      hint.innerHTML = '⚡ <strong>Harici GPU Modeli</strong>: ' + gpuTxt;
+    }
+  };
+
+  window.switchModelAndRetry = function (newModelId) {
+    var sel = document.getElementById('videoI2vModelSelect');
+    if (sel && newModelId) {
+      sel.value = newModelId;
+      window.updateVideoModelRouteHint();
+    }
+    window.handleStudioVideoSubmit(null);
+  };
+
+  window.openHfWaterfallPanel = function () {
+    window.switchStudioView('music');
+    setTimeout(function () {
+      var ta = document.getElementById('musicKeyHfToken');
+      if (ta) {
+        var det = ta.closest('details');
+        if (det) det.open = true;
+        ta.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        ta.focus();
+      }
+    }, 120);
+  };
 
   function loadBurcCatalog() {
     if (_burcCatalogLoaded) return;
@@ -848,7 +907,7 @@
           style_preset: stylePreset,
           image_model: imageModel,
           i2v_model: i2vModel,
-          render_target: 'kaggle_32gb',
+          render_target: (i2vModel === 'ltx-2.5-mlx' || i2vModel === 'wan2.2-ti2v-5b') ? 'mac_local' : 'kaggle_32gb',
           aspect_ratio: aspect,
           duration: duration,
           camera_motion: cameraMotion,
@@ -925,29 +984,67 @@
             if (badge) { badge.textContent = '❌ Başarısız'; badge.className = 'site-badge site-badge-sim'; }
             if (hud) hud.innerHTML += '<br><span style="color:var(--site-danger);">❌ ' + esc(errMsg) + '</span>';
             if (stage) {
-              stage.innerHTML = '<div style="text-align:center; padding:16px; color:var(--site-danger);">❌ ' + esc(errMsg) + '</div>';
+              var isQuota = /quota|zerogpu|kota/i.test(String(errMsg || ''));
+              var recoveryBtns = isQuota
+                ? '<div style="display:flex; gap:8px; flex-wrap:wrap; justify-content:center; margin-top:12px;">' +
+                  '<button type="button" class="site-btn site-btn-primary" style="padding:8px 13px; font-size:0.8rem;" onclick="switchModelAndRetry(\'wan2.2-ti2v-5b\')">🍎 Mac Yerel (Wan 2.2 5B · Kotasız)</button>' +
+                  '<button type="button" class="site-btn site-btn-ghost" style="padding:8px 13px; font-size:0.8rem;" onclick="switchModelAndRetry(\'ltx-2.5-mlx\')">🍎 Mac Yerel (LTX-2.5 MLX)</button>' +
+                  '<button type="button" class="site-btn site-btn-ghost" style="padding:8px 13px; font-size:0.8rem;" onclick="handleStudioVideoSubmit(null, \'image_then_i2v\', null, \'camera_motion_only\')">⚡ 2D Önizleme (Simülasyon)</button>' +
+                  '<button type="button" class="site-btn site-btn-ghost" style="padding:8px 13px; font-size:0.8rem;" onclick="openHfWaterfallPanel()">🔑 Ek HF_TOKEN Ekle</button>' +
+                  '</div>'
+                : '';
+              stage.innerHTML = '<div style="text-align:center; padding:16px;"><div style="color:var(--site-danger); font-size:0.86rem;">❌ ' + esc(errMsg) + '</div>' + recoveryBtns + '</div>';
             }
           }, 300);
           return;
         }
-        if (badge) badge.textContent = '⏳ GPU Kuyruğunda';
+        var isMacTarget = (task.render_target === 'mac_local' || task.execution_backend === 'mac_local');
+        if (badge) {
+          badge.textContent = isMacTarget
+            ? (task.mac_worker_online ? '🍎 Mac Yerel Üretimde' : '🍎 Mac İşçi Bekleniyor')
+            : '📦 GPU Kuyruğunda';
+          badge.className = isMacTarget && task.mac_worker_online ? 'site-badge site-badge-free' : 'site-badge site-badge-auto';
+        }
         if (stage) {
+          var qTitle = isMacTarget
+            ? (task.mac_worker_online ? '🍎 Mac Apple Silicon Yerel İşçi Çalışıyor (Sıfır Kota)' : '🍎 Mac Yerel İşçi Bekleniyor (0 HF Kotası)')
+            : '⚡ Kaggle/Colab GPU İşçisi Bekleniyor (HF ZeroGPU Kullanmaz)';
+          var altBtn = !isMacTarget
+            ? '<button type="button" class="site-btn site-btn-primary" style="padding:7px 12px; font-size:0.8rem;" onclick="switchModelAndRetry(\'wan2.2-ti2v-5b\')">🍎 Mac Yerel ile Şimdi Üret</button>'
+            : '';
           stage.innerHTML =
-            '<div style="text-align:center; padding:16px;">' +
-            '<strong>GPU İşçisi Bekleniyor</strong>' +
-            '<p style="margin:6px 0; font-size:0.82rem; color:var(--site-text-dim);">Bilet: <code>' + esc(task.job_id) + '</code> · ' + esc(task.message || '') + '</p>' +
-            '<button type="button" class="site-btn site-btn-ghost" onclick="instantRenderQueuedJob(\'' + esc(task.job_id) + '\')">🎞️ Anında Bulut Önizleme (Kamera Hareketi)</button>' +
-            '</div>';
+            '<div style="text-align:center; padding:18px;">' +
+            '<strong>' + qTitle + '</strong>' +
+            '<p id="studioAsyncProgMsg" style="margin:8px 0; font-size:0.82rem; color:var(--site-accent);">' + esc(task.message || '') + '</p>' +
+            '<div style="height:8px; max-width:340px; margin:8px auto; background:rgba(148,163,184,0.2); border-radius:999px; overflow:hidden;">' +
+            '<div id="studioAsyncProgBar" style="height:100%; width:' + Math.max(4, Number(task.progress_pct || 4)) + '%; background:var(--site-accent); transition:width 0.4s ease;"></div>' +
+            '</div>' +
+            '<div style="font-size:0.74rem; color:var(--site-text-dim); margin-bottom:10px;">Bilet: <code>' + esc(task.job_id) + '</code></div>' +
+            '<div style="display:flex; gap:8px; flex-wrap:wrap; justify-content:center;">' +
+            altBtn +
+            '<button type="button" class="site-btn site-btn-ghost" style="padding:7px 12px; font-size:0.8rem;" onclick="instantRenderQueuedJob(\'' + esc(task.job_id) + '\')">🎞️ Anında 2D Önizleme (Simülasyon)</button>' +
+            '</div></div>';
         }
         window.loadStudioQueue();
         window.pollLabJob(task.job_id, function (guncel) {
           var liveTk = token();
+          var pct = Math.max(4, Math.min(100, Number(guncel.progress_pct || 4)));
+          var pMsg = document.getElementById('studioAsyncProgMsg');
+          var pBar = document.getElementById('studioAsyncProgBar');
+          var liveText = guncel.current_stage || guncel.message || guncel.status || '';
+          if (pMsg && liveText) pMsg.textContent = liveText;
+          if (pBar) pBar.style.width = pct + '%';
+          if (badge && !guncel.output_url && guncel.gpu_durum === 'isleniyor') {
+            badge.textContent = (isMacTarget ? '🍎 Mac Render (%' : '⚡ GPU Render (%') + pct + ')';
+            badge.className = 'site-badge site-badge-free';
+          }
           if (guncel.output_url && guncel.status !== 'onizleme_hazir') _renderVideoPlayer(guncel, liveTk);
-          else if (guncel.preview_image_url) _renderPreviewApprove(guncel, i2vModel, liveTk);
+          else if (guncel.preview_image_url && guncel.status === 'onizleme_hazir') _renderPreviewApprove(guncel, i2vModel, liveTk);
         }, function (errMsg) {
-          if (badge) badge.textContent = '⏳ Kuyrukta';
-          if (hud) hud.innerHTML += '<br>⚠️ ' + esc(errMsg);
-        });
+          if (badge) { badge.textContent = '❌ Başarısız'; badge.className = 'site-badge site-badge-sim'; }
+          if (hud) hud.innerHTML += '<br><span style="color:var(--site-danger);">❌ ' + esc(errMsg) + '</span>';
+          if (stage) stage.innerHTML = '<div style="text-align:center; padding:16px; color:var(--site-danger);">❌ ' + esc(errMsg) + '</div>';
+        }, 450);
       })
       .catch(function (err) {
         if (badge) badge.textContent = '❌ Hata';
@@ -1774,17 +1871,43 @@
         if (!resp || !resp.status) return;
         var s = resp.status;
         _liveGpuWorkersCount = Number(s.active_workers_count || 0);
+        _liveMacWorkersCount = Number(s.mac_workers_count || 0);
+        _liveCloudGpuWorkersCount = Number(s.cloud_gpu_workers_count || 0);
+        if (s.hf_waterfall) {
+          _hfHealthyKeysCount = Number(s.hf_waterfall.healthy_keys || 0);
+          _hfTotalKeysCount = Number(s.hf_waterfall.total_keys || 0);
+        }
         var topBadge = document.getElementById('topGpuBadge');
         var warn = document.getElementById('studioGpuWorkerWarn');
         var hud = document.getElementById('gpuOutputHud');
         if (topBadge) {
-          topBadge.textContent = _liveGpuWorkersCount > 0 ? ('🟢 GPU: ' + _liveGpuWorkersCount) : '⚡ GPU: 0 (Standby)';
-          topBadge.className = _liveGpuWorkersCount > 0 ? 'site-badge site-badge-free' : 'site-badge';
+          if (_liveCloudGpuWorkersCount > 0) {
+            topBadge.textContent = '🟢 GPU: ' + _liveCloudGpuWorkersCount + (_liveMacWorkersCount > 0 ? (' · 🍎 Mac: ' + _liveMacWorkersCount) : '');
+            topBadge.className = 'site-badge site-badge-free';
+          } else if (_liveMacWorkersCount > 0) {
+            topBadge.textContent = '🍎 Mac Yerel: Bağlı';
+            topBadge.className = 'site-badge site-badge-free';
+          } else {
+            topBadge.textContent = '⚡ GPU: 0 (Standby)';
+            topBadge.className = 'site-badge';
+          }
         }
         if (warn) {
-          warn.textContent = _liveGpuWorkersCount > 0 ? ('🟢 Canlı GPU: ' + _liveGpuWorkersCount) : '⚡ GPU: 0 (Bulut + Kuyruk)';
-          warn.className = _liveGpuWorkersCount > 0 ? 'site-badge site-badge-free' : 'site-badge site-badge-auto';
+          if (_liveMacWorkersCount > 0 && _liveCloudGpuWorkersCount > 0) {
+            warn.textContent = '🟢 Mac + GPU Bağlı';
+            warn.className = 'site-badge site-badge-free';
+          } else if (_liveMacWorkersCount > 0) {
+            warn.textContent = '🟢 🍎 Mac Yerel Bağlı (Kotasız)';
+            warn.className = 'site-badge site-badge-free';
+          } else if (_liveCloudGpuWorkersCount > 0) {
+            warn.textContent = '🟢 Canlı GPU: ' + _liveCloudGpuWorkersCount;
+            warn.className = 'site-badge site-badge-free';
+          } else {
+            warn.textContent = '⚡ GPU: 0 (Bulut + Kuyruk)';
+            warn.className = 'site-badge site-badge-auto';
+          }
         }
+        if (window.updateVideoModelRouteHint) window.updateVideoModelRouteHint();
         if (hud) {
           hud.innerHTML =
             '• Durum: <strong>' + esc(s.cluster_status) + '</strong><br>' +

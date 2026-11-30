@@ -372,6 +372,9 @@
                 </select>
               </div>
             </div>
+            <div id="videoModelRouteHint" class="vstudio-mini-hint" style="margin:2px 0 8px; padding:6px 10px; border-radius:8px; border:1px solid var(--site-border); background:color-mix(in srgb, var(--site-bg-soft) 72%, transparent); font-size:0.76rem;">
+              ☁️ Bulut HF ZeroGPU Şelalesi · Kotasız sınırsız 60–180 sn üretim için <strong>🍎 LTX-2.5 MLX [YEREL]</strong> veya <strong>Wan 2.2 TI2V 5B [YEREL]</strong> seçin.
+            </div>
 
             <!-- 3b. Higgsfield Yönetmen Masası (Kamera Şeridi + Hareket Şiddeti · Işık · Lens) -->
             <div class="vstudio-higgs-deck">
@@ -872,6 +875,8 @@
             </p>
             <div
               style="display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:8px; margin-top:8px;">
+              <textarea id="musicKeyHfToken" rows="2" class="site-textarea"
+                placeholder="HF_TOKEN (HuggingFace ZeroGPU Video — alt alta birden fazla ücretsiz hesap tokeni)" autocomplete="off"></textarea>
               <textarea id="musicKeyGemini" rows="2" class="site-textarea"
                 placeholder="GEMINI_API_KEY (alt alta birden fazla hesap anahtarı)" autocomplete="off"></textarea>
               <textarea id="musicKeyElevenlabs" rows="2" class="site-textarea"

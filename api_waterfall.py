@@ -82,6 +82,19 @@ def split_multi_keys(raw: Any) -> List[str]:
     return out
 
 
+def _parse_retry_after_seconds(message: str) -> Optional[float]:
+    """'Try again in 8:24:20' veya 'Try again in 15:00' ifadelerini saniyeye çevirir."""
+    m = re.search(r"try again in\s+(\d+):(\d{2})(?::(\d{2}))?", str(message or ""), flags=re.IGNORECASE)
+    if not m:
+        return None
+    a, b, c = m.group(1), m.group(2), m.group(3)
+    if c is not None:
+        total = int(a) * 3600 + int(b) * 60 + int(c)
+    else:
+        total = int(a) * 60 + int(b)
+    return float(max(60, min(total, 6 * 3600)))
+
+
 def classify_api_error(status_code: Optional[int], message: str) -> Tuple[str, float, str]:
     """Hata kodunu ve mesajını şelale aksiyonuna dönüştürür."""
     low = str(message or "").lower()
@@ -89,6 +102,9 @@ def classify_api_error(status_code: Optional[int], message: str) -> Tuple[str, f
         return "leaked", LEAKED_TTL_SEC, "403 sızdırılmış anahtar (atlandı)"
     if status_code in (401, 403) or "api_key_invalid" in low or "permission_denied" in low or "unauthorized" in low or "invalid api key" in low:
         return "invalid", LEAKED_TTL_SEC, f"HTTP {status_code or 403} yetkisiz/geçersiz (atlandı)"
+    if "zerogpu" in low or "exceeded your free" in low or "gpu quota" in low:
+        ttl = _parse_retry_after_seconds(message) or (30 * 60.0)
+        return "quota", ttl, "ZeroGPU kota dolu (soğumada)"
     if status_code == 429 or "resource_exhausted" in low or "quota" in low or "rate limit" in low or "too many requests" in low:
         return "quota", QUOTA_TTL_SEC, "429 kota/hız sınırı (soğumada)"
     if status_code == 400 and ("api key" in low or "key not valid" in low):

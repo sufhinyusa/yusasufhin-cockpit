@@ -389,7 +389,7 @@
       var p = wf.providers[k];
       var chip = document.createElement('span');
       chip.className = p.healthy_keys > 0 ? 'site-badge site-badge-free' : 'site-badge';
-      var shortName = k.replace('_API_KEY', '').replace('_API_TOKEN', '');
+      var shortName = k.replace('_API_KEY', '').replace('_API_TOKEN', '').replace('HF_TOKEN', 'HF ZeroGPU');
       var extra = '';
       if (p.leaked_or_invalid_keys > 0) extra += ' · ' + p.leaked_or_invalid_keys + ' engelli';
       if (p.cooldown_keys > 0) extra += ' · ' + p.cooldown_keys + ' soğumada';
@@ -752,6 +752,7 @@
     var st = document.getElementById('musicKeySaveStatus');
     var payload = { append: appendMode !== false };
     var map = {
+      HF_TOKEN: 'musicKeyHfToken',
       GEMINI_API_KEY: 'musicKeyGemini',
       ELEVENLABS_API_KEY: 'musicKeyElevenlabs',
       STABILITY_API_KEY: 'musicKeyStability',
@@ -783,6 +784,7 @@
           if (st) { st.textContent = '✅ Anahtarlar 0600 izinle şelaleye eklendi ve soğuma sıfırlandı!'; st.style.color = 'var(--site-accent)'; }
           if (Array.isArray(res.d.models)) renderMusicModels(res.d.models);
           if (res.d.waterfall) renderMusicWaterfall(res.d.waterfall);
+          if (window.refreshGpuStatus) window.refreshGpuStatus();
         } else {
           if (st) { st.textContent = '⚠️ ' + ((res.d && res.d.detail) || 'Kaydedilemedi.'); st.style.color = 'var(--site-danger)'; }
         }

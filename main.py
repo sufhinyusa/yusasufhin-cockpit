@@ -43,10 +43,19 @@ app = FastAPI(
 
 DEFAULT_PORT = 27491
 
-# GPU işçisine (Kaggle/Colab) devredilecek render hedefleri (2026-11-11).
-# Bu hedeflerle üretilen işler `gpu_kuyruk=True` alır; Kaggle/Colab işçisi
-# `/api/worker/claim` ile alıp GERÇEK FLUX.2/Wan2.1 difüzyonuyla yeniden üretir.
-GPU_HEDEFLERI = {"kaggle_32gb", "google_colab", "hybrid_cluster", "gpu"}
+# GPU/Mac işçisine devredilecek render hedefleri (2026-11-30).
+# Bu hedeflerle üretilen işler `gpu_kuyruk=True` alır; Kaggle/Colab veya yerel Mac işçisi
+# `/api/worker/claim` ile alıp GERÇEK difüzyonla üretir (asla gizlice ZeroGPU'ya düşmez).
+GPU_HEDEFLERI = {"kaggle_32gb", "google_colab", "hybrid_cluster", "gpu", "mac_local"}
+MAC_LOCAL_VIDEO_MODELS = {"ltx-2.5-mlx", "wan2.2-ti2v-5b"}
+CLOUD_ZEROGPU_VIDEO_MODELS = {"wan2.2-i2v-14b-lightning", "ltx-video"}
+GPU_WORKER_VIDEO_MODELS = {
+    "wan2.1-i2v-14b",
+    "wan2.1-vace-1.3b",
+    "cogvideox-5b-i2v",
+    "svd-xt",
+    "wan2.1-t2v-1.3b",
+}
 
 # CORS Ayarları (Özel Origin Kısıtlaması & CSRF Koruması)
 ALLOWED_ORIGINS = [
@@ -634,19 +643,24 @@ def _bearer_token(authorization: Optional[str]) -> str:
 
 async def verify_worker_key(
     x_worker_key: Optional[str] = Header(None, alias="X-Worker-Key"),
+    x_bridge_secret: Optional[str] = Header(None, alias="X-Fabrika-Bridge-Secret"),
     authorization: Optional[str] = Header(None),
 ) -> str:
-    """GPU işçisi uçları için zorunlu anahtar doğrulaması (X-Worker-Key veya Bearer)."""
+    """GPU/Mac işçisi uçları için zorunlu anahtar doğrulaması (X-Worker-Key, Bearer veya Mac Bridge sırrı)."""
     saglanan = (x_worker_key or "").strip() or _bearer_token(authorization)
     beklenen = get_worker_key()
-    if not saglanan or not beklenen or not hmac.compare_digest(
+    if saglanan and beklenen and hmac.compare_digest(
         saglanan.encode("utf-8"), beklenen.encode("utf-8")
     ):
-        raise HTTPException(
-            status_code=403,
-            detail="Geçersiz veya eksik GPU işçi anahtarı (X-Worker-Key / Bearer).",
-        )
-    return "worker"
+        return "worker"
+    if x_bridge_secret and x_bridge_secret.strip():
+        from mac_bridge import bridge_hub
+        if bridge_hub.verify_secret(x_bridge_secret, _valid_bridge_secrets()):
+            return "mac_worker"
+    raise HTTPException(
+        status_code=403,
+        detail="Geçersiz veya eksik GPU işçi anahtarı (X-Worker-Key / Bearer).",
+    )
 
 def _validate_job_id(job_id: str) -> str:
     if not isinstance(job_id, str) or not JOB_ID_RE.match(job_id):
@@ -747,6 +761,9 @@ def _launch_async_video_render(
                     "progress_pct": 100,
                     "error": err_txt,
                     "message": err_txt,
+                    "quota_exhausted": bool((res or {}).get("quota_exhausted")),
+                    "tried_hf_accounts": (res or {}).get("tried_hf_accounts"),
+                    "mac_worker_online": _has_live_mac_worker(),
                     "preview_image_url": (res or {}).get("preview_image_url") or task_data.get("preview_image_url"),
                 })
                 return
@@ -2276,9 +2293,21 @@ def _url_den_gorsel_ham(url: str) -> Optional[bytes]:
 
 
 def _has_live_gpu_worker() -> bool:
-    """Son 60 saniyede kalp atışı göndermiş gerçek GPU işçisi var mı kontrol eder."""
+    """Son 60 saniyede kalp atışı göndermiş gerçek GPU veya Mac işçisi var mı kontrol eder."""
     _prune_stale_workers()
     return bool(ACTIVE_GPU_WORKERS)
+
+
+def _has_live_mac_worker() -> bool:
+    """Son 60 saniyede kalp atışı göndermiş yerel Apple Silicon Mac video işçisi var mı."""
+    _prune_stale_workers()
+    return any(str(w.get("worker_type") or "").lower() == "mac_local" for w in ACTIVE_GPU_WORKERS.values())
+
+
+def _has_live_cloud_gpu_worker() -> bool:
+    """Son 60 saniyede kalp atışı göndermiş Kaggle/Colab GPU işçisi var mı."""
+    _prune_stale_workers()
+    return any(str(w.get("worker_type") or "").lower() in ("kaggle", "colab", "gpu") for w in ACTIVE_GPU_WORKERS.values())
 
 
 def _call_preview_single_image(fn: Any, prompt: str, hedef: Path, **kwargs: Any) -> Dict[str, Any]:
@@ -2579,6 +2608,7 @@ def _run_instant_cloud_render_sync(
                 playback_speed=playback_speed,
                 pace_mode=pace_mode,
                 progress_cb=progress_cb,
+                data_dir=DATA_DIR,
             )
             if i2v_res.get("ok"):
                 res = i2v_res
@@ -2586,6 +2616,8 @@ def _run_instant_cloud_render_sync(
                 return {
                     "ok": False,
                     "needs_gpu_worker": True,
+                    "quota_exhausted": bool(i2v_res.get("quota_exhausted")),
+                    "tried_hf_accounts": i2v_res.get("tried_hf_accounts"),
                     "preview_image_url": f"/api/media/file?path={src_img.name}" if src_img.is_file() else None,
                     "error": i2v_res.get("error") or (
                         "Gerçek AI video motoru (Wan 2.2 Lightning [BULUT] / LTX-Video) şu an yanıt vermedi; "
@@ -3761,6 +3793,7 @@ async def studio_stitch_clips(req: Request):
                         i2v_model=i2v_model,
                         playback_speed=playback_speed,
                         pace_mode=pace_mode,
+                        data_dir=DATA_DIR,
                     )
                     if not i2v_res.get("ok") or not i2v_seg.is_file():
                         raise RuntimeError(
@@ -4168,9 +4201,33 @@ async def studio_video_generate(req: Request):
         "hyperframes_motion", "product_launch",
     )
     if method in gpu_diffusion_methods:
-        flf2v_cloud_ok = (method == "flf2v" and (execution_mode == "real_i2v" or i2v_model == "wan2.2-i2v-14b-lightning"))
+        explicit_i2v_model = str(body.get("i2v_model") or body.get("video_model") or "").strip().lower()
+        i2v_norm = i2v_model.strip().lower()
+        is_mac_local_model = (
+            i2v_norm in MAC_LOCAL_VIDEO_MODELS
+            and method not in ("flux2_resim", "image_first_preview", "hyperframes_motion", "product_launch")
+            and execution_mode != "camera_motion_only"
+        )
+        is_explicit_gpu_model = (
+            explicit_i2v_model in GPU_WORKER_VIDEO_MODELS
+            and method not in ("flux2_resim", "image_first_preview", "hyperframes_motion", "product_launch")
+            and execution_mode in ("real_i2v", "gpu_queue")
+        )
+        if is_mac_local_model:
+            render_target = "mac_local"
+        elif is_explicit_gpu_model and render_target == "mac_local":
+            render_target = "kaggle_32gb"
+
+        flf2v_cloud_ok = (
+            method == "flf2v"
+            and not is_mac_local_model
+            and not is_explicit_gpu_model
+            and (execution_mode == "real_i2v" or i2v_norm == "wan2.2-i2v-14b-lightning")
+        )
         aninda = (
-            method != "vace_r2v"
+            not is_mac_local_model
+            and not is_explicit_gpu_model
+            and method != "vace_r2v"
             and (method != "flf2v" or flf2v_cloud_ok)
             and (
                 method in ("hyperframes_motion", "product_launch")
@@ -4380,6 +4437,81 @@ async def studio_video_generate(req: Request):
                 except Exception:
                     pass
 
+        saved_beats: List[Dict[str, Any]] = []
+        for b_idx, b in enumerate((raw_scene_beats or [])[:24]):
+            if not isinstance(b, dict):
+                continue
+            b_img_url = None
+            if b.get("image_base64"):
+                try:
+                    raw_b_bytes = _decode_image_base64(str(b["image_base64"]))
+                    MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+                    (MEDIA_DIR / f"{job_id}_beat_{b_idx}.png").write_bytes(raw_b_bytes)
+                    b_img_url = f"/api/worker/beat-image/{job_id}/{b_idx}"
+                except (ValueError, OSError):
+                    pass
+            saved_beats.append({
+                "prompt": str(b.get("prompt") or "")[:300],
+                "camera_motion": str(b.get("camera_motion") or camera_motion)[:32],
+                "duration_sec": (
+                    max(2.0, min(180.0, float(b.get("duration_sec") or 4.0)))
+                    if (isinstance(b.get("duration_sec"), (int, float)) and math.isfinite(float(b.get("duration_sec"))))
+                    else 4.0
+                ),
+                "change_scene": bool(b.get("change_scene", False)),
+                "beat_image_url": b_img_url,
+            })
+
+        mac_worker_on = _has_live_mac_worker()
+        cloud_gpu_on = _has_live_cloud_gpu_worker()
+        if is_mac_local_model:
+            queue_status = (
+                "kuyrukta (🍎 Mac Yerel İşçi alıyor…)"
+                if mac_worker_on
+                else "kuyrukta (🍎 Mac Yerel İşçi bekleniyor)"
+            )
+            queue_msg = (
+                f"🍎 Yerel model ({i2v_model}) HuggingFace ZeroGPU kotası kullanmaz — Mac M1 Pro işçisi canlı, "
+                f"{round(sure_sn)} sn video bilgisayarınızda kotasız üretilecek."
+                if mac_worker_on
+                else (
+                    f"🍎 Yerel model ({i2v_model}) HuggingFace ZeroGPU kotası kullanmaz ve Mac Yerel İşçi kuyruğuna alındı. "
+                    "Mac'inizde mac_video_worker.py çalıştığında otomatik üretilip yüklenecektir."
+                )
+            )
+            exec_backend = "mac_local"
+        elif is_explicit_gpu_model:
+            queue_status = (
+                "kuyrukta (⚡ Kaggle/Colab GPU İşçisi alıyor…)"
+                if cloud_gpu_on
+                else "kuyrukta (⚡ Kaggle/Colab GPU İşçisi bekleniyor)"
+            )
+            queue_msg = (
+                f"⚡ GPU modeli ({i2v_model}) HF ZeroGPU yerine canlı Kaggle/Colab GPU işçisine aktarıldı."
+                if cloud_gpu_on
+                else (
+                    f"⚡ GPU modeli ({i2v_model}) HF ZeroGPU kotası tüketmez — Kaggle/Colab GPU kuyruğuna alındı. "
+                    "Hemen kotasız üretim için Mac Yerel (LTX-2.5 MLX / Wan 2.2 5B) seçebilirsiniz."
+                )
+            )
+            exec_backend = "gpu_worker"
+        else:
+            queue_status = "kuyrukta (GPU işçisi bekleniyor)"
+            queue_msg = (
+                f"Önce {image_model} ile anahtar kare üretilecek; beğendiğinizde {i2v_model} ile videoya çevirebilirsiniz."
+                if method in ("flux2_resim", "image_first_preview")
+                else (
+                    "Tutarlı Karakter R2V (Wan2.1-VACE-1.3B) GPU kuyruğuna alındı."
+                    if method == "vace_r2v"
+                    else (
+                        "İlk+Son Kare Geçişi FLF2V (Wan2.1-VACE-1.3B) GPU kuyruğuna alındı."
+                        if method == "flf2v"
+                        else f"Tutarlı 2 aşamalı GPU üretimi ({image_model} → {i2v_model}) kuyruğa alındı."
+                    )
+                )
+            )
+            exec_backend = "cloud_zerogpu" if aninda else "gpu_worker"
+
         task_data = {
             "job_id": job_id,
             "channel": channel,
@@ -4397,6 +4529,9 @@ async def studio_video_generate(req: Request):
             "image_model": image_model,
             "i2v_model": i2v_model,
             "video_model": i2v_model,
+            "execution_backend": exec_backend,
+            "mac_worker_online": mac_worker_on,
+            "gpu_worker_online": cloud_gpu_on,
             "style_preset": style_preset,
             "camera_motion": camera_motion,
             "motion_intensity": motion_intensity,
@@ -4404,19 +4539,7 @@ async def studio_video_generate(req: Request):
             "lens": lens,
             "playback_speed": playback_speed,
             "pace_mode": pace_mode,
-            "scene_beats": [
-                {
-                    "prompt": str(b.get("prompt") or "")[:300],
-                    "camera_motion": str(b.get("camera_motion") or camera_motion)[:32],
-                    "duration_sec": (
-                        max(2.0, min(60.0, float(b.get("duration_sec") or 4.0)))
-                        if (isinstance(b.get("duration_sec"), (int, float)) and math.isfinite(float(b.get("duration_sec"))))
-                        else 4.0
-                    ),
-                    "change_scene": bool(b.get("change_scene", False)),
-                }
-                for b in (raw_scene_beats or [])[:12] if isinstance(b, dict)
-            ],
+            "scene_beats": saved_beats,
             "workflow": workflow or method,
             "method": method,
             "mode": "flux2_resim" if method in ("flux2_resim", "image_first_preview") else method,
@@ -4425,14 +4548,14 @@ async def studio_video_generate(req: Request):
             "sure_sn": round(sure_sn, 1),
             "duration": round(sure_sn, 1),
             "voice": voice,
-            "status": "kuyrukta (GPU işçisi bekleniyor)",
+            "status": queue_status,
             "progress_pct": 0,
             "stages": [
                 {"ad": "1. Stil & Prompt Kurgusu", "durum": "tamamlandi"},
-                {"ad": f"2. Görsel ({image_model}) / Video ({i2v_model})", "durum": "kuyrukta (GPU işçisi bekleniyor)"},
+                {"ad": f"2. Görsel ({image_model}) / Video ({i2v_model})", "durum": queue_status},
                 {"ad": "3. Mux & YouTube Paketi", "durum": "beklemede"},
             ],
-            "artifacts": {"kaynak": "gpu_kuyruk", "image_model": image_model, "i2v_model": i2v_model, "tts": tts_info},
+            "artifacts": {"kaynak": exec_backend, "image_model": image_model, "i2v_model": i2v_model, "tts": tts_info},
             "tts": tts_info,
             "output_url": None,
             "download_url": None,
@@ -4445,30 +4568,8 @@ async def studio_video_generate(req: Request):
             "gpu_kuyruk": True,
             "gpu_durum": "bekliyor",
             "created_at": time.time(),
-            "message": (
-                f"Önce {image_model} ile anahtar kare üretilecek; beğendiğinizde {i2v_model} ile videoya çevirebilirsiniz."
-                if method in ("flux2_resim", "image_first_preview")
-                else (
-                    "Tutarlı Karakter R2V (Wan2.1-VACE-1.3B) GPU kuyruğuna alındı."
-                    if method == "vace_r2v"
-                    else (
-                        "İlk+Son Kare Geçişi FLF2V (Wan2.1-VACE-1.3B) GPU kuyruğuna alındı."
-                        if method == "flf2v"
-                        else f"Tutarlı 2 aşamalı GPU üretimi ({image_model} → {i2v_model}) kuyruğa alındı."
-                    )
-                )
-            ),
+            "message": queue_msg,
         }
-        flf2v_cloud_ok = (method == "flf2v" and (execution_mode == "real_i2v" or i2v_model == "wan2.2-i2v-14b-lightning"))
-        aninda = (
-            method != "vace_r2v"
-            and (method != "flf2v" or flf2v_cloud_ok)
-            and (
-                method in ("hyperframes_motion", "product_launch")
-                or execution_mode in ("instant_cloud", "camera_motion_only", "real_i2v")
-                or (execution_mode == "auto" and not _has_live_gpu_worker())
-            )
-        )
         use_async = (
             bool(body.get("async_job"))
             or (not os.environ.get("PYTEST_CURRENT_TEST") and (sure_sn > 12.0 or execution_mode == "real_i2v"))
@@ -5251,10 +5352,37 @@ async def burc_video_generate(req: Request):
         },
         "created_at": time.time(),
     }
+    explicit_burc_model = str(body.get("i2v_model") or body.get("video_model") or "").strip().lower()
+    is_burc_mac_local = (
+        i2v_model.strip().lower() in MAC_LOCAL_VIDEO_MODELS
+        and yontem != "flux2_resim"
+        and execution_mode != "camera_motion_only"
+    )
+    is_burc_explicit_gpu = (
+        explicit_burc_model in GPU_WORKER_VIDEO_MODELS
+        and yontem != "flux2_resim"
+        and execution_mode in ("real_i2v", "gpu_queue")
+    )
+    if is_burc_mac_local:
+        job["render_target"] = "mac_local"
+        job["execution_backend"] = "mac_local"
+        job["mac_worker_online"] = _has_live_mac_worker()
+        job["status"] = "kuyrukta (🍎 Mac Yerel İşçi alıyor…)" if job["mac_worker_online"] else "kuyrukta (🍎 Mac Yerel İşçi bekleniyor)"
+        job["message"] = f"🍎 Yerel model ({i2v_model}) Mac Yerel İşçi kuyruğuna alındı (HF ZeroGPU kotası kullanmaz)."
+    elif is_burc_explicit_gpu:
+        job["execution_backend"] = "gpu_worker"
+        job["gpu_worker_online"] = _has_live_cloud_gpu_worker()
+        job["status"] = "kuyrukta (⚡ Kaggle/Colab GPU İşçisi bekleniyor)"
+        job["message"] = f"⚡ GPU modeli ({i2v_model}) Kaggle/Colab GPU kuyruğuna alındı (HF ZeroGPU kotası kullanmaz)."
+
     aninda = (
-        yontem == "hyperframes_motion"
-        or execution_mode in ("instant_cloud", "camera_motion_only")
-        or (execution_mode in ("auto", "real_i2v") and not _has_live_gpu_worker())
+        not is_burc_mac_local
+        and not is_burc_explicit_gpu
+        and (
+            yontem == "hyperframes_motion"
+            or execution_mode in ("instant_cloud", "camera_motion_only")
+            or (execution_mode in ("auto", "real_i2v") and not _has_live_gpu_worker())
+        )
     )
     use_async_burc = (
         bool(body.get("async_job"))
@@ -5360,7 +5488,7 @@ async def burc_video_generate(req: Request):
         }
 
     _append_job_record(job)
-    mesaj = (
+    mesaj = job.get("message") or (
         "Wan2.1 I2V işi GPU kuyruğuna alındı."
         if yontem == "wan_i2v"
         else "FLUX.2 önizleme görseli GPU kuyruğuna alındı; onay sonrası wan_i2v ile devam edin."
@@ -5609,23 +5737,41 @@ def _prune_stale_workers():
 
 @app.get("/api/gpu/cluster/status", dependencies=[Depends(verify_auth)])
 async def gpu_status():
-    """Gerçek GPU işçi bağlantı durumu (Kural 1 gereği dürüst telemetri)."""
+    """Gerçek GPU & Mac Yerel işçi bağlantı durumu (Kural 1 gereği dürüst telemetri)."""
     _prune_stale_workers()
     _release_expired_claims()
     kaggle_connected = any(w.get("worker_type") == "kaggle" for w in ACTIVE_GPU_WORKERS.values())
     colab_connected = any(w.get("worker_type") == "colab" for w in ACTIVE_GPU_WORKERS.values())
+    mac_local_connected = any(w.get("worker_type") == "mac_local" for w in ACTIVE_GPU_WORKERS.values())
+    mac_workers_count = sum(1 for w in ACTIVE_GPU_WORKERS.values() if w.get("worker_type") == "mac_local")
+    cloud_gpu_count = sum(1 for w in ACTIVE_GPU_WORKERS.values() if w.get("worker_type") in ("kaggle", "colab", "gpu"))
     toplam_vram = sum(float(w.get("vram_gb", 0)) for w in ACTIVE_GPU_WORKERS.values())
-    gpu_bagli = bool(kaggle_connected or colab_connected)
+    gpu_bagli = bool(kaggle_connected or colab_connected or mac_local_connected)
     aktif_sayi = len(ACTIVE_GPU_WORKERS)
 
-    if gpu_bagli:
-        st_label = "active (Kaggle Dual-T4 Bağlı)" if kaggle_connected else "active (Google Colab T4 Bağlı)"
+    try:
+        from api_waterfall import summarize_waterfall
+        hf_wf = summarize_waterfall("HF_TOKEN", data_dir=DATA_DIR, base_get_env=get_secret_from_env)
+    except Exception:
+        hf_wf = {"prefix": "HF_TOKEN", "total_keys": 0, "healthy_keys": 0, "cooldown_keys": 0}
+
+    if kaggle_connected:
+        st_label = "active (Kaggle Dual-T4 Bağlı)"
         msg = f"Canlı GPU işçisi bağlı ({toplam_vram:.1f} GB vRAM). İşler bulut GPU'sunda render edilmektedir."
+    elif colab_connected:
+        st_label = "active (Google Colab T4 Bağlı)"
+        msg = f"Canlı GPU işçisi bağlı ({toplam_vram:.1f} GB vRAM). İşler bulut GPU'sunda render edilmektedir."
+    elif mac_local_connected:
+        st_label = "active (🍎 Mac Apple Silicon Yerel İşçi Bağlı)"
+        msg = (
+            f"Canlı Mac Yerel Video İşçisi bağlı ({toplam_vram:.1f} GB birleşik bellek). "
+            "[YEREL] modeller (LTX-2.5 MLX / Wan 2.2 5B) sıfır HF kotasıyla doğrudan bilgisayarınızda üretilir."
+        )
     else:
         st_label = "standby (GPU işçisi bekleniyor)"
         msg = (
             "Canlı GPU işçisi bağlı değil. GPU render hakkında hiçbir çevrimiçi iddia yoktur; "
-            "işler kuyrukta bekler, Kaggle/Colab bağlandığında gerçek difüzyonla işlenir."
+            "işler kuyrukta bekler, Kaggle/Colab veya Mac Yerel işçi bağlandığında gerçek difüzyonla işlenir."
         )
 
     return {
@@ -5635,10 +5781,14 @@ async def gpu_status():
             "gpu_bagli": gpu_bagli,
             "colab_connected": colab_connected,
             "kaggle_connected": kaggle_connected,
+            "mac_local_connected": mac_local_connected,
+            "mac_workers_count": mac_workers_count,
+            "cloud_gpu_workers_count": cloud_gpu_count,
             "allocated_vram_gb": toplam_vram if gpu_bagli else 0.0,
             "mode": CURRENT_GPU_MODE,
             "active_workers_count": aktif_sayi,
             "workers": list(ACTIVE_GPU_WORKERS.values()),
+            "hf_waterfall": hf_wf,
             "message": msg,
             "simulasyon": not gpu_bagli,
         }
@@ -5764,11 +5914,13 @@ def _worker_job_payload(job: Dict[str, Any]) -> Dict[str, Any]:
 async def worker_claim(
     worker_id: Optional[str] = Query(None),
     mod: Optional[str] = Query(None),
+    target: Optional[str] = Query(None),
 ):
-    """Kaggle veya Colab GPU işçisinin sıradaki video veya müzik görevini alması.
+    """Kaggle, Colab veya yerel Mac işçisinin sıradaki video veya müzik görevini alması.
 
     `gpu_kuyruk=True` işaretli kayıtlar önceliklidir. Opsiyonel `mod` parametresiyle
-    (örn. `mod=musicgen` veya `mod=video,musicgen`) iş türü filtrelenebilir.
+    (örn. `mod=musicgen` veya `mod=video,musicgen`) iş türü, `target` parametresiyle
+    (örn. `target=mac_local` veya `target=kaggle_32gb`) hedef işçi filtrelenebilir.
     """
     _prune_stale_workers()
     secilen: Optional[Dict[str, Any]] = None
@@ -5776,8 +5928,30 @@ async def worker_claim(
     izinli_modlar = {
         m.strip().lower() for m in str(mod or "").split(",") if m.strip()
     }
+    izinli_hedefler = {
+        t.strip().lower() for t in str(target or "").split(",") if t.strip()
+    }
+    is_mac_caller = (
+        "mac_local" in izinli_hedefler
+        or str(worker_id or "").lower().startswith("mac")
+    )
+
+    def _hedef_uygun_mu(j: Dict[str, Any]) -> bool:
+        rt = str(j.get("render_target") or "").strip().lower()
+        im = str(j.get("i2v_model") or j.get("video_model") or "").strip().lower()
+        is_mac_job = rt == "mac_local" or im in MAC_LOCAL_VIDEO_MODELS
+        if izinli_hedefler and "all" not in izinli_hedefler:
+            if "mac_local" in izinli_hedefler and is_mac_job:
+                return True
+            return rt in izinli_hedefler
+        # Hedef belirtmeyen CUDA (Kaggle/Colab) işçileri Apple Silicon MLX işini çalmamalı!
+        if is_mac_job and not is_mac_caller:
+            return False
+        return True
 
     def _mod_uygun_mu(j: Dict[str, Any]) -> bool:
+        if not _hedef_uygun_mu(j):
+            return False
         if not izinli_modlar or "all" in izinli_modlar:
             return True
         jm = str(j.get("method") or j.get("mode") or "").strip().lower()
@@ -5793,14 +5967,19 @@ async def worker_claim(
         degisti = _release_expired_claims_data(data)
         jobs = data.get("jobs", [])
 
-        # 1) Açıkça GPU'ya bırakılmış işler (öncelik)
+        # 1) Açıkça GPU/Mac'e bırakılmış işler (öncelik)
         for j in jobs:
             if j.get("gpu_kuyruk") and j.get("gpu_durum") == "bekliyor" and _mod_uygun_mu(j):
                 j["gpu_durum"] = "isleniyor"
-                j["claimed_by"] = worker_id or "gpu_worker"
+                j["claimed_by"] = worker_id or ("mac_local_worker" if is_mac_caller else "gpu_worker")
                 j["claimed_at"] = time.time()
                 is_mus = str(j.get("method") or "").lower() in ("musicgen", "gpu_muzik", "acestep", "gpu_acestep", "gpu-acestep-1.5")
-                j["status"] = "isleniyor (GPU müzik)" if is_mus else "isleniyor (GPU render)"
+                if is_mus:
+                    j["status"] = "isleniyor (GPU müzik)"
+                elif str(j.get("render_target") or "").lower() == "mac_local" or is_mac_caller:
+                    j["status"] = "isleniyor (🍎 Mac Yerel AI Render)"
+                else:
+                    j["status"] = "isleniyor (GPU render)"
                 secilen = j
                 claim_mod = "gpu_kuyruk"
                 break
@@ -5851,6 +6030,7 @@ async def worker_progress(req: Request):
                 continue
             j["progress_pct"] = pct
             j["current_stage"] = stage
+            j["message"] = stage
             j["updated_at"] = time.time()
             if failed:
                 j["status"] = "basarisiz (GPU işçisi)"
@@ -6094,18 +6274,29 @@ async def worker_upload(
         indirme_url = f"{cikti_url}&download=1"
 
         def _video_kaydet(data: Dict[str, Any]) -> None:
+            temiz_motor = str(engine_label or "").strip()[:140]
             for j in data.get("jobs", []):
                 if not _is_job(j, jid):
                     continue
-                j["status"] = "tamamlandi (GPU render)"
+                is_mac_out = str(j.get("render_target") or "").lower() == "mac_local" or "mac" in temiz_motor.lower() or "mlx" in temiz_motor.lower()
+                j["status"] = "tamamlandi (🍎 Mac Yerel AI Video)" if is_mac_out else "tamamlandi (GPU render)"
                 j["progress_pct"] = 100
                 j["file_size_bytes"] = boyut
                 j["size_kb"] = max(1, round(boyut / 1024))
                 j["simulasyon"] = False
+                j["video_difuzyonu"] = True
                 j["gpu_durum"] = "tamam"
-                j["kaynak"] = str(j.get("kaynak") or "gpu_worker_wan21_flux2")
+                j["kaynak"] = temiz_motor or ("mac_local_apple_silicon" if is_mac_out else str(j.get("kaynak") or "gpu_worker_wan21_flux2"))
                 j["output_url"] = cikti_url
                 j["download_url"] = indirme_url
+                try:
+                    from video_render import video_kalite_denetle
+                    kr = video_kalite_denetle(hedef, beklenen_oran=j.get("aspect_ratio"))
+                    if isinstance(kr, dict) and kr.get("sure_sn"):
+                        j["kalite_raporu"] = kr
+                        j["duration_sec"] = round(float(kr["sure_sn"]), 2)
+                except Exception:
+                    pass
                 try:
                     from channels_manager import ChannelStore
 
@@ -6149,6 +6340,20 @@ async def worker_end_image(job_id: str):
         if yol.is_file():
             return FileResponse(yol, media_type=_gorsel_media_type(yol))
     raise HTTPException(status_code=404, detail="Bitiş görseli bulunamadı.")
+
+
+@app.get("/api/worker/beat-image/{job_id}/{beat_idx}", dependencies=[Depends(verify_worker_key)])
+async def worker_beat_image(job_id: str, beat_idx: int):
+    """İşçinin çoklu ara sahne (scene_beats) görselini indirdiği korumalı uç."""
+    jid = _validate_job_id(job_id)
+    idx = int(beat_idx)
+    if idx < 0 or idx > 24:
+        raise HTTPException(status_code=400, detail="Geçersiz beat_idx.")
+    for ad in (f"{jid}_beat_{idx}.png", f"{jid}_beat_{idx}.jpg"):
+        yol = MEDIA_DIR / ad
+        if yol.is_file():
+            return FileResponse(yol, media_type=_gorsel_media_type(yol))
+    raise HTTPException(status_code=404, detail="Ara sahne görseli bulunamadı.")
 
 @app.get("/api/worker/ref-audio/{job_id}", dependencies=[Depends(verify_worker_key)])
 async def worker_ref_audio(job_id: str):

@@ -45,7 +45,7 @@ MUSIC_JOBS_STATE_FILENAME = "music_jobs_state.json"
 R2_MUSIC_SECRETS_KEY = "state/music_secrets.json"
 R2_MUSIC_HISTORY_KEY = "state/music_history.json"
 R2_MUSIC_JOBS_KEY = "state/music_jobs_state.json"
-ALLOWED_SECRET_KEYS = ("GEMINI_API_KEY", "ELEVENLABS_API_KEY", "STABILITY_API_KEY", "REPLICATE_API_TOKEN")
+ALLOWED_SECRET_KEYS = ("HF_TOKEN", "GEMINI_API_KEY", "ELEVENLABS_API_KEY", "STABILITY_API_KEY", "REPLICATE_API_TOKEN")
 AUTO_WATERFALL_ORDER = (
     "lyria-3.5",
     "lyria-3-clip-preview",
