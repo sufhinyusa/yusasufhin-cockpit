@@ -549,59 +549,117 @@ def _concat_mp4_segments(
     playback_speed: float = 1.0,
     constant_pace: bool = True,
     target_fps: int = 24,
+    out_size: Optional[Tuple[int, int]] = None,
 ) -> bool:
-    """Ardışık I2V kliplerini sabit FPS, sınır yavaşlama kırpması ve tek tip akış hızıyla birleştirir."""
+    """Ardışık I2V kliplerini sabit FPS, 1 sn GOP, sınır yavaşlama kırpması, tek tip hız ve atomik stream-copy ile birleştirir."""
     if not segment_paths:
         return False
     ff = _ffmpeg_bin()
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     sp = _normalize_speed(playback_speed)
     fps_val = max(16, min(60, int(target_fps or 24)))
-    pts_expr = f"setpts=(PTS-STARTPTS)/{sp:.4f},fps={fps_val}"
+    on_render = bool(os.environ.get("RENDER") or os.environ.get("RENDER_SERVICE_ID"))
+    enc_preset = "ultrafast" if on_render else "veryfast"
+
+    # Tüm segmentler aynı çözünürlük & SPS/PPS paylaşsın (wan22↔ltx geçişinde -c:v copy uyumu)
+    eff_size = out_size
+    if eff_size is None and len(segment_paths) > 1:
+        try:
+            from video_render import video_kalite_denetle as _vkd_sz
+            info0 = _vkd_sz(segment_paths[0]) or {}
+            w0, h0 = int(info0.get("genislik") or 0), int(info0.get("yukseklik") or 0)
+            if w0 >= 64 and h0 >= 64:
+                eff_size = (w0, h0)
+        except Exception:
+            eff_size = None
+
+    scale_part = ""
+    if eff_size and eff_size[0] >= 64 and eff_size[1] >= 64:
+        ow = int(eff_size[0]) - (int(eff_size[0]) % 2)
+        oh = int(eff_size[1]) - (int(eff_size[1]) % 2)
+        scale_part = f"scale={ow}:{oh}:force_original_aspect_ratio=increase,crop={ow}:{oh},setsar=1,"
+    pts_expr = f"{scale_part}setpts=(PTS-STARTPTS)/{sp:.4f},fps={fps_val},format=yuv420p"
+    enc_common = [
+        "-c:v", "libx264", "-preset", enc_preset, "-profile:v", "main", "-level", "4.0",
+        "-g", str(fps_val), "-keyint_min", str(fps_val), "-sc_threshold", "0",
+        "-threads", "1", "-crf", "22", "-pix_fmt", "yuv420p", "-video_track_timescale", "24000", "-an",
+    ]
+    gecici_out = out_mp4.with_name(f".{out_mp4.stem}.{time.time_ns()}.concat.mp4")
 
     if len(segment_paths) == 1:
         cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", str(segment_paths[0]), "-vf", pts_expr]
         if target_duration and target_duration > 0:
             cmd += ["-t", f"{target_duration:.3f}"]
-        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-threads", "1", "-crf", "21", "-pix_fmt", "yuv420p", "-an", "-movflags", "+faststart", str(out_mp4)]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-        return r.returncode == 0 and out_mp4.is_file()
+        cmd += enc_common + ["-movflags", "+faststart", str(gecici_out)]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=95)
+        if r.returncode == 0 and gecici_out.is_file() and gecici_out.stat().st_size > 1024:
+            os.replace(gecici_out, out_mp4)
+            return True
+        gecici_out.unlink(missing_ok=True)
+        return False
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="hf_chain_"))
     try:
         norm_list: List[Path] = []
         n_seg = len(segment_paths)
+        accum_out = 0.0
         for i, spath in enumerate(segment_paths):
             norm = tmp_dir / f"seg_{i}.mp4"
             vf = pts_expr
-            if constant_pace:
-                seg_dur = _probe_mp4_duration(spath)
-                if seg_dur > 1.5:
-                    # Sahne sınırındaki başlangıç ivmelenmesi (0.08s) ve bitiş yavaşlama
-                    # kuyruğunu (0.12s) kırparak yürüyüş temposunu sahne arası sabit tut
-                    t_start = 0.08 if i > 0 else 0.0
-                    t_end = (seg_dur - 0.12) if (i < n_seg - 1) else seg_dur
-                    if t_end - t_start >= 0.6:
-                        vf = f"trim=start={t_start:.3f}:end={t_end:.3f},{pts_expr}"
-            rn = subprocess.run(
-                [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", str(spath),
-                 "-vf", vf,
-                 "-c:v", "libx264", "-preset", "veryfast", "-tune", "film", "-threads", "1", "-crf", "21",
-                 "-pix_fmt", "yuv420p", "-an", str(norm)],
-                capture_output=True, text=True, timeout=180,
-            )
-            if rn.returncode == 0 and norm.is_file():
+            seg_dur = _probe_mp4_duration(spath)
+            if constant_pace and seg_dur > 1.5:
+                # Sahne sınırındaki başlangıç ivmelenmesi (0.08s) ve bitiş yavaşlama
+                # kuyruğunu (0.12s) kırparak yürüyüş temposunu sahne arası sabit tut
+                t_start = 0.08 if i > 0 else 0.0
+                t_end = (seg_dur - 0.12) if (i < n_seg - 1) else seg_dur
+                if t_end - t_start >= 0.6:
+                    vf = f"trim=start={t_start:.3f}:end={t_end:.3f},{pts_expr}"
+                    eff_out = (t_end - t_start) / sp
+                else:
+                    eff_out = seg_dur / sp
+            else:
+                eff_out = seg_dur / sp
+
+            # Son segmentte (veya hedef süreye ulaşıldığında) kare-hassas kırpma yaparak
+            # stream-copy GOP taşmasını sıfırla (60–180 sn hedefe tam oturur)
+            seg_cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", str(spath), "-vf", vf]
+            if target_duration and target_duration > 0:
+                kalan_hedef = target_duration - accum_out
+                if kalan_hedef <= 0.08:
+                    break
+                if eff_out > 0.0 and kalan_hedef < eff_out:
+                    seg_cmd += ["-t", f"{kalan_hedef:.3f}"]
+                    eff_out = kalan_hedef
+            seg_cmd += enc_common + [str(norm)]
+            rn = subprocess.run(seg_cmd, capture_output=True, text=True, timeout=95)
+            if rn.returncode == 0 and norm.is_file() and norm.stat().st_size > 1024:
                 norm_list.append(norm)
+                accum_out += max(0.0, _probe_mp4_duration(norm) or eff_out)
         if not norm_list:
             return False
         list_txt = tmp_dir / "concat.txt"
         list_txt.write_text("\n".join(f"file '{p.as_posix()}'" for p in norm_list), encoding="utf-8")
+        # 1. Öncelik: OOM-güvenli -c:v copy (aynı SPS/PPS + 1s GOP + kare-hassas son segment)
+        cmd_copy = [ff, "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(list_txt)]
+        if target_duration and target_duration > 0:
+            cmd_copy += ["-t", f"{target_duration:.3f}"]
+        cmd_copy += ["-c:v", "copy", "-movflags", "+faststart", str(gecici_out)]
+        r2 = subprocess.run(cmd_copy, capture_output=True, text=True, timeout=90)
+        if r2.returncode == 0 and gecici_out.is_file() and gecici_out.stat().st_size > 2048:
+            os.replace(gecici_out, out_mp4)
+            return True
+        gecici_out.unlink(missing_ok=True)
+        # Yedek: yeniden kodlama
         cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(list_txt)]
         if target_duration and target_duration > 0:
             cmd += ["-t", f"{target_duration:.3f}"]
-        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-threads", "1", "-crf", "21", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_mp4)]
-        r2 = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
-        return r2.returncode == 0 and out_mp4.is_file()
+        cmd += enc_common + ["-movflags", "+faststart", str(gecici_out)]
+        r3 = subprocess.run(cmd, capture_output=True, text=True, timeout=95)
+        if r3.returncode == 0 and gecici_out.is_file() and gecici_out.stat().st_size > 2048:
+            os.replace(gecici_out, out_mp4)
+            return True
+        gecici_out.unlink(missing_ok=True)
+        return False
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -929,16 +987,17 @@ def _plan_i2v_beats(
     playback_speed: float = 1.0,
     constant_pace: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Tek sahne (60 sn'ye kadar tam) veya çoklu ara sahne (12 sahneye kadar) planını segment listesine böler."""
+    """Tek sahne (180 sn / 24 segmente kadar tam) veya çoklu ara sahne planını segment listesine böler."""
     sp = _normalize_speed(playback_speed)
     seam_trim = 0.20 if constant_pace else 0.0
+    max_segments = 24
 
     if scene_beats:
         plan: List[Dict[str, Any]] = []
-        valid_beats = [b for b in scene_beats[:12] if isinstance(b, dict)]
+        valid_beats = [b for b in scene_beats[:max_segments] if isinstance(b, dict)]
         multi_beat = len(valid_beats) > 1
         for idx, raw_b in enumerate(valid_beats):
-            hedef_b_dur = max(2.0, min(60.0, float(raw_b.get("duration_sec") or 4.0)))
+            hedef_b_dur = max(2.0, min(180.0, float(raw_b.get("duration_sec") or 4.0)))
             edge_comp = seam_trim if multi_beat else 0.0
             ham_gerekli = max(2.0, hedef_b_dur * sp + edge_comp)
             b_img = Path(raw_b["image_path"]) if raw_b.get("image_path") else (src if idx == 0 else None)
@@ -948,7 +1007,7 @@ def _plan_i2v_beats(
             # Uzun bir ara sahne (> max_seg_dur) kendi içinde de kesintisiz alt segmentlere bölünür
             kalan_b = ham_gerekli
             sub_idx = 0
-            while kalan_b >= 0.8 and len(plan) < 12:
+            while kalan_b >= 0.8 and len(plan) < max_segments:
                 extra_seam = seam_trim if kalan_b > max_seg_dur else 0.0
                 parca = min(max_seg_dur, max(2.0, kalan_b + extra_seam))
                 eff_parca = max(0.8, parca - (seam_trim if (multi_beat or kalan_b > max_seg_dur) else 0.0))
@@ -970,7 +1029,7 @@ def _plan_i2v_beats(
                 plan[-1]["end_image_path"] = end_image_path
             return plan
 
-    target_dur = max(2.0, min(60.0, float(duration_sec or 5.0)))
+    target_dur = max(2.0, min(180.0, float(duration_sec or 5.0)))
     raw_needed = max(2.0, target_dur * sp)
     if raw_needed <= max_seg_dur:
         seg = {
@@ -985,8 +1044,8 @@ def _plan_i2v_beats(
         return [seg]
 
     eff_yield = max(2.0, max_seg_dur - seam_trim)
-    n_needed = max(2, min(12, int(math.ceil(raw_needed / eff_yield))))
-    # Her segmente eşit ham süre dağıt (tüm sahneler aynı akış ritminde kalsın)
+    n_needed = max(2, min(max_segments, int(math.ceil(raw_needed / eff_yield))))
+    # Her segmente eşit ham süre dağıt (60–180 sn boyunca aynı sabit ritim)
     per_raw = max(2.0, min(max_seg_dur, (raw_needed + seam_trim * (n_needed - 1)) / n_needed))
     plan = []
     for i in range(n_needed):
@@ -1097,6 +1156,11 @@ def cloud_real_i2v_animate(
             )
             segment_mp4s: List[Path] = []
             chain_warning = ""
+            backup_client: Any = None
+            backup_key, backup_space, backup_max_seg = (
+                ("ltx", LTX_DISTILLED_SPACE, 5.0) if engine_key == "wan22" else ("wan22", WAN22_LIGHTNING_SPACE, 8.0)
+            )
+            used_backup_midchain = False
             try:
                 client = Client(space_id, token=tok, verbose=False)
                 aktif_gorsel = _prepare_aspect_image(src, work_dir / f"{engine_key}_start.png", w, h)
@@ -1155,16 +1219,52 @@ def cloud_real_i2v_animate(
                                 seed=int(seed or 42) + seg_idx,
                             )
                     except Exception as seg_err:
+                        # Uzun (60-180 sn) zincirde birincil Space kotaya takılırsa yedek Space ile kesintisiz devam et
                         if segment_mp4s:
-                            chain_warning = (
-                                f"ZeroGPU kotası nedeniyle hedef {float(duration_sec):.0f} sn yerine "
-                                f"{len(segment_mp4s)}/{len(beats)} sahne üretilebildi ({type(seg_err).__name__})."
-                            )
-                            break
-                        raise
-                    gradio_tmp_paths.append(gp)
+                            try:
+                                if backup_client is None:
+                                    backup_client = Client(backup_space, token=tok, verbose=False)
+                                if backup_key == "wan22":
+                                    gp = _wan22_lightning_i2v_segment(
+                                        client=backup_client,
+                                        handle_file_fn=handle_file,
+                                        image_path=aktif_gorsel,
+                                        end_image_path=end_framed,
+                                        prompt=beat_prompt,
+                                        negative_prompt=eff_neg,
+                                        duration_sec=min(backup_max_seg, beat["duration_sec"]),
+                                        seed=int(seed or 42) + seg_idx,
+                                    )
+                                else:
+                                    gp = _ltx_distilled_i2v_segment(
+                                        client=backup_client,
+                                        handle_file_fn=handle_file,
+                                        image_path=aktif_gorsel,
+                                        prompt=beat_prompt,
+                                        negative_prompt=eff_neg,
+                                        duration_sec=min(backup_max_seg, beat["duration_sec"]),
+                                        lw=lw,
+                                        lh=lh,
+                                        seed=int(seed or 42) + seg_idx,
+                                    )
+                                used_backup_midchain = True
+                            except Exception:
+                                chain_warning = (
+                                    f"ZeroGPU kotası nedeniyle hedef {float(duration_sec):.0f} sn yerine "
+                                    f"{len(segment_mp4s)}/{len(beats)} sahne üretilebildi ({type(seg_err).__name__})."
+                                )
+                                break
+                        else:
+                            raise
+                    gp_path = Path(gp)
                     yerel_seg = work_dir / f"{engine_key}_seg_{seg_idx}.mp4"
-                    shutil.copy2(gp, yerel_seg)
+                    shutil.copy2(gp_path, yerel_seg)
+                    # Render /tmp dolmasını önlemek için Gradio geçici klibini hemen temizle
+                    try:
+                        if gp_path.is_file():
+                            gp_path.unlink(missing_ok=True)
+                    except OSError:
+                        gradio_tmp_paths.append(gp_path)
                     segment_mp4s.append(yerel_seg)
                     if seg_idx + 1 < len(beats) and beats[seg_idx + 1].get("image_path") is None:
                         son_kare = _extract_last_frame(
@@ -1194,14 +1294,16 @@ def cloud_real_i2v_animate(
                 for b in beats[:len(segment_mp4s)]
             )
             merged_raw = work_dir / f"{engine_key}_merged.mp4"
-            if not _concat_mp4_segments(
+            merged_already_sized = _concat_mp4_segments(
                 segment_mp4s,
                 merged_raw,
                 target_duration=None if chain_warning else total_planned,
                 playback_speed=sp,
                 constant_pace=const_pace,
                 target_fps=24,
-            ):
+                out_size=(w, h),
+            )
+            if not merged_already_sized:
                 shutil.copy2(segment_mp4s[0], merged_raw)
 
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -1214,30 +1316,38 @@ def cloud_real_i2v_animate(
                 pre_dur = total_planned
             hedef_mux_dur = min(total_planned, pre_dur) if chain_warning else pre_dur
             has_audio = bool(audio_path and Path(audio_path).is_file() and Path(audio_path).stat().st_size > 500)
+            has_sub = bool(ass_path and Path(ass_path).is_file())
             cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", str(merged_raw)]
             if has_audio:
                 cmd += ["-i", str(audio_path)]
             else:
                 cmd += ["-f", "lavfi", "-t", f"{max(1.0, hedef_mux_dur):.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
-            vf_parts: List[str] = [
-                f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,format=yuv420p"
-            ]
-            if ass_path and Path(ass_path).is_file():
-                kacis = str(Path(ass_path)).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
-                vf_parts.append(f"subtitles=filename='{kacis}'")
-            cmd += [
-                "-vf", ",".join(vf_parts),
-                "-map", "0:v:0", "-map", "1:a:0",
-                "-c:v", "libx264", "-preset", "veryfast", "-threads", "1", "-crf", "21", "-pix_fmt", "yuv420p",
-            ]
+
+            if merged_already_sized and not has_sub:
+                # Sıfır ek yeniden kodlama (60-180 sn için <10 MB RAM ve <1 sn)
+                cmd += ["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy"]
+                vf_parts: List[str] = []
+            else:
+                vf_parts = [
+                    f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,format=yuv420p"
+                ]
+                if has_sub:
+                    kacis = str(Path(ass_path)).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+                    vf_parts.append(f"subtitles=filename='{kacis}'")
+                cmd += [
+                    "-vf", ",".join(vf_parts),
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "libx264", "-preset", "ultrafast" if os.environ.get("RENDER") else "veryfast",
+                    "-threads", "1", "-crf", "22", "-pix_fmt", "yuv420p",
+                ]
             if has_audio:
                 cmd += ["-af", f"apad=whole_dur={hedef_mux_dur:.3f}"]
             cmd += ["-c:a", "aac", "-b:a", "128k", "-t", f"{max(1.0, hedef_mux_dur):.3f}", "-movflags", "+faststart", str(gecici)]
 
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=95)
             if r.returncode != 0 and len(vf_parts) > 1:
                 cmd_no_sub = [x if not x.startswith("scale=") else vf_parts[0] for x in cmd]
-                r = subprocess.run(cmd_no_sub, capture_output=True, text=True, timeout=180)
+                r = subprocess.run(cmd_no_sub, capture_output=True, text=True, timeout=95)
             if r.returncode != 0 or not gecici.is_file():
                 gecici.unlink(missing_ok=True)
                 shutil.copy2(merged_raw, gecici)
@@ -1249,10 +1359,21 @@ def cloud_real_i2v_animate(
             except Exception:
                 kalite = {"gecerli": True, "uygun": True, "genislik": w, "yukseklik": h}
 
+            gercek_sure = round(float(kalite.get("sure_sn") or hedef_mux_dur), 2)
+            hedef_istek = float(duration_sec or total_planned)
+            if not chain_warning and used_backup_midchain and (hedef_istek - gercek_sure) > 2.5:
+                chain_warning = (
+                    f"Yedek motor (LTX) segment tavanı nedeniyle hedef {hedef_istek:.0f} sn yerine "
+                    f"{gercek_sure:.1f} sn üretildi."
+                )
+
             mscore = _measure_video_motion_score(out)
-            kaynak_ad = (
-                "wan2.2-i2v-14b-lightning [BULUT]" if engine_key == "wan22" else "ltx-video-distilled-i2v [BULUT]"
-            )
+            if used_backup_midchain:
+                kaynak_ad = "wan2.2-i2v-14b-lightning + ltx-video [BULUT]"
+            else:
+                kaynak_ad = (
+                    "wan2.2-i2v-14b-lightning [BULUT]" if engine_key == "wan22" else "ltx-video-distilled-i2v [BULUT]"
+                )
             return {
                 "ok": bool(kalite.get("gecerli", True)) and out.is_file() and out.stat().st_size > 10000,
                 "path": out,

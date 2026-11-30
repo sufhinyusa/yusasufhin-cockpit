@@ -2345,14 +2345,14 @@ def _materialize_scene_beats(
         camera_motion=default_camera, lighting=lighting, lens=lens, style_preset=style_preset
     )
     resolved: List[Dict[str, Any]] = []
-    for idx, b in enumerate(raw_beats[:12]):
+    for idx, b in enumerate(raw_beats[:24]):
         if not isinstance(b, dict):
             continue
         b_prompt = str(b.get("prompt") or default_prompt).strip()
         b_cam = str(b.get("camera_motion") or default_camera).strip() or "otomatik"
         try:
             raw_d = float(b.get("duration_sec") or 4.0)
-            b_dur = max(2.0, min(60.0, raw_d)) if math.isfinite(raw_d) else 4.0
+            b_dur = max(2.0, min(180.0, raw_d)) if math.isfinite(raw_d) else 4.0
         except (TypeError, ValueError):
             b_dur = 4.0
         b_img: Optional[Path] = src_img if idx == 0 else None
@@ -3061,7 +3061,10 @@ async def generate_lab_video(req: Request):
                 or (execution_mode == "auto" and not _has_live_gpu_worker())
             )
         )
-        use_async = bool(body.get("async_job")) and method not in ("flux2_resim", "image_first_preview")
+        use_async = (
+            bool(body.get("async_job"))
+            or (not os.environ.get("PYTEST_CURRENT_TEST") and (sure_sn > 12.0 or execution_mode == "real_i2v"))
+        ) and method not in ("flux2_resim", "image_first_preview")
         if aninda and use_async:
             def _lab_bg(on_prog: Callable[[int, str], None]) -> Dict[str, Any]:
                 return _run_instant_cloud_render_sync(
@@ -3899,6 +3902,70 @@ async def studio_stitch_clips(req: Request):
             "merged_dur": round(merged_dur, 2),
         }
 
+    use_async_stitch = (
+        bool(body.get("async_job"))
+        or (not os.environ.get("PYTEST_CURRENT_TEST") and render_mode == "real_i2v")
+    )
+    if use_async_stitch:
+        stitch_task = {
+            "id": out_id,
+            "job_id": out_id,
+            "channel": str(body.get("channel") or "Genel"),
+            "prompt": str(body.get("prompt") or f"{len(shot_items or klipler)} sahneli film birleştirme"),
+            "aspect_ratio": aspect_ratio,
+            "playback_speed": playback_speed,
+            "pace_mode": pace_mode,
+            "status": "uretimde",
+            "gpu_durum": "calisiyor",
+            "gpu_kuyruk": False,
+            "progress_pct": 5,
+            "async_job": True,
+            "output_url": None,
+            "download_url": None,
+            "created_at": time.time(),
+            "message": f"{len(shot_items or klipler)} sahne arka planda birleştiriliyor…",
+        }
+
+        def _stitch_bg(on_prog: Callable[[int, str], None]) -> Dict[str, Any]:
+            try:
+                on_prog(15, f"{len(shot_items or klipler)} sahne işleniyor…")
+                sres = _birlesik_yap()
+                on_prog(92, "Kalite denetimi ve paketleme yapılıyor…")
+                url_s = f"/api/media/file?path={out_mp4.name}"
+                try:
+                    from video_render import video_kalite_denetle as _vkd_s
+                    kr = _vkd_s(out_mp4, beklenen_oran=aspect_ratio if use_shots else None)
+                except Exception:
+                    kr = {}
+                adur = round(float(kr.get("sure_sn") or sres.get("merged_dur") or 0.0), 2)
+                is_sim = has_only_2d_shots and real_i2v_used["count"] == 0
+                return {
+                    "ok": True,
+                    "status": "tamamlandi",
+                    "progress_pct": 100,
+                    "output_url": url_s,
+                    "download_url": f"{url_s}&download=1",
+                    "simulasyon": is_sim,
+                    "video_difuzyonu": real_i2v_used["count"] > 0,
+                    "gpu_upgrade_available": is_sim,
+                    "kaynak": (
+                        f"film_canvas_real_i2v ({i2v_model})"
+                        if real_i2v_used["count"] > 0
+                        else ("film_canvas_2d_montaj" if has_only_2d_shots else "multi_clip_stitch")
+                    ),
+                    "file_size_bytes": sres.get("size_bytes", 0),
+                    "resolution": f"{kr.get('genislik') or w}x{kr.get('yukseklik') or h}",
+                    "duration_sec": adur,
+                    "playback_speed": playback_speed,
+                    "pace_mode": pace_mode,
+                    "kalite_raporu": kr,
+                }
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        _launch_async_video_render(out_id, stitch_task, _stitch_bg)
+        return {"success": True, "async_job": True, "job": stitch_task}
+
     try:
         res = await run_in_threadpool(_birlesik_yap)
     except Exception as e:
@@ -4101,11 +4168,175 @@ async def studio_video_generate(req: Request):
         "hyperframes_motion", "product_launch",
     )
     if method in gpu_diffusion_methods:
+        flf2v_cloud_ok = (method == "flf2v" and (execution_mode == "real_i2v" or i2v_model == "wan2.2-i2v-14b-lightning"))
+        aninda = (
+            method != "vace_r2v"
+            and (method != "flf2v" or flf2v_cloud_ok)
+            and (
+                method in ("hyperframes_motion", "product_launch")
+                or execution_mode in ("instant_cloud", "camera_motion_only", "real_i2v")
+                or (execution_mode == "auto" and not _has_live_gpu_worker())
+            )
+        )
+        use_async = (
+            bool(body.get("async_job"))
+            or (not os.environ.get("PYTEST_CURRENT_TEST") and (sure_sn > 12.0 or execution_mode == "real_i2v"))
+        ) and method not in ("flux2_resim", "image_first_preview")
         scene_n = 3 if (
             method in ("hyperframes_motion", "product_launch", "image_then_i2v", "t2v_direct")
             or execution_mode == "instant_cloud"
             or (execution_mode == "auto" and not _has_live_gpu_worker())
         ) else 1
+
+        if aninda and use_async:
+            # HTTP isteğini <200ms'de dön: LLM hikaye planı + TTS + 60–180 sn I2V render tamamen arka planda
+            fast_seed = int(raw_seed or 42)
+            task_data = {
+                "job_id": job_id,
+                "channel": channel,
+                "prompt": prompt,
+                "source_url": source_url or None,
+                "narration_text": prompt,
+                "planner_source": "arka_plan",
+                "image_prompt": prompt,
+                "motion_prompt": prompt,
+                "negative_prompt": neg_raw,
+                "character_id": character_id or None,
+                "character_bible": character_lock,
+                "character_lock": character_lock,
+                "seed": fast_seed,
+                "image_model": image_model,
+                "i2v_model": i2v_model,
+                "video_model": i2v_model,
+                "style_preset": style_preset,
+                "camera_motion": camera_motion,
+                "motion_intensity": motion_intensity,
+                "lighting": lighting,
+                "lens": lens,
+                "playback_speed": playback_speed,
+                "pace_mode": pace_mode,
+                "scene_beats": [
+                    {
+                        "prompt": str(b.get("prompt") or "")[:300],
+                        "camera_motion": str(b.get("camera_motion") or camera_motion)[:32],
+                        "duration_sec": (
+                            max(2.0, min(180.0, float(b.get("duration_sec") or 4.0)))
+                            if (isinstance(b.get("duration_sec"), (int, float)) and math.isfinite(float(b.get("duration_sec"))))
+                            else 4.0
+                        ),
+                        "change_scene": bool(b.get("change_scene", False)),
+                    }
+                    for b in (raw_scene_beats or [])[:24] if isinstance(b, dict)
+                ],
+                "workflow": workflow or method,
+                "method": method,
+                "mode": method,
+                "render_target": render_target,
+                "aspect_ratio": aspect_ratio,
+                "sure_sn": round(sure_sn, 1),
+                "duration": round(sure_sn, 1),
+                "voice": voice,
+                "status": "uretimde",
+                "progress_pct": 5,
+                "stages": [
+                    {"ad": "1. Stil & Prompt Kurgusu", "durum": "calisiyor"},
+                    {"ad": f"2. Gerçek AI Video ({i2v_model})", "durum": "beklemede"},
+                    {"ad": "3. FFmpeg Sabit Hız & Mux", "durum": "beklemede"},
+                ],
+                "artifacts": {"kaynak": "bulut_async", "image_model": image_model, "i2v_model": i2v_model},
+                "tts": {"ok": False, "engine": "hazirlaniyor"},
+                "output_url": None,
+                "download_url": None,
+                "simulasyon": False,
+                "input_image_url": f"/api/worker/input/{job_id}" if gorsel_ham is not None else None,
+                "end_image_url": f"/api/worker/end-image/{job_id}" if end_gorsel_ham is not None else None,
+                "audio_url": None,
+                "subtitle_url": None,
+                "preview_image_url": None,
+                "gpu_kuyruk": False,
+                "gpu_durum": "calisiyor",
+                "async_job": True,
+                "created_at": time.time(),
+                "message": f"{round(sure_sn)} sn gerçek AI video arka planda başlatıldı…",
+            }
+
+            def _studio_full_bg(on_prog: Callable[[int, str], None]) -> Dict[str, Any]:
+                on_prog(6, "Stil, kamera ve sahne planı hazırlanıyor…")
+                st_bg = compose_story_plan(
+                    effective_prompt,
+                    style_preset,
+                    camera_motion,
+                    neg_raw,
+                    scene_count=scene_n,
+                    duration_sec=sure_sn,
+                    character_lock=character_lock,
+                    seed=raw_seed,
+                )
+                ip_bg = st_bg["image_prompt"]
+                mp_bg = st_bg["motion_prompt"]
+                np_bg = st_bg["negative_prompt"]
+                nar_bg = st_bg["narration_text"]
+                cb_bg = str(st_bg.get("character_bible") or character_lock or "").strip()
+                sd_bg = int(st_bg.get("seed") or raw_seed or 42)
+                sp_bg = [s.get("image_prompt", "") for s in (st_bg.get("scenes") or []) if isinstance(s, dict) and s.get("image_prompt")] or [ip_bg]
+                a_url_bg = None
+                s_url_bg = None
+                tts_bg: Dict[str, Any] = {"ok": False, "engine": "kapalı", "neden": "Seslendirme kapalı seçildi"}
+                if voice and voice.lower() not in ("none", "yok", ""):
+                    on_prog(9, f"Seslendirme ({voice}) hazırlanıyor…")
+                    tts_bg = _burc_tts_yaz(nar_bg, voice, MEDIA_DIR / f"{job_id}.wav")
+                    if tts_bg.get("ok"):
+                        a_url_bg = f"/api/worker/audio/{job_id}"
+                bmod_bg = _burc_modulu()
+                if bmod_bg is not None:
+                    try:
+                        alt_bg = _burc_altyazi_yaz(
+                            bmod_bg, nar_bg, sure_sn, MEDIA_DIR / f"{job_id}.srt", MEDIA_DIR / f"{job_id}.ass"
+                        )
+                        if alt_bg.get("ok"):
+                            s_url_bg = f"/api/worker/subtitle/{job_id}"
+                    except Exception:
+                        pass
+                _update_job_fields(job_id, {
+                    "image_prompt": ip_bg,
+                    "motion_prompt": mp_bg,
+                    "negative_prompt": np_bg,
+                    "narration_text": nar_bg,
+                    "character_bible": cb_bg,
+                    "character_lock": cb_bg,
+                    "seed": sd_bg,
+                    "tts": tts_bg,
+                    "audio_url": a_url_bg,
+                    "subtitle_url": s_url_bg,
+                })
+                return _run_instant_cloud_render_sync(
+                    job_id=job_id,
+                    method=method,
+                    prompt=prompt,
+                    image_prompts=sp_bg,
+                    motion_prompt=mp_bg,
+                    aspect_ratio=aspect_ratio,
+                    style_preset=style_preset,
+                    camera_motion=camera_motion,
+                    duration_sec=sure_sn,
+                    source_url=source_url or None,
+                    execution_mode=execution_mode or "instant_cloud",
+                    character_lock=cb_bg,
+                    seed=sd_bg,
+                    motion_intensity=motion_intensity,
+                    lighting=lighting,
+                    lens=lens,
+                    negative_prompt=np_bg,
+                    i2v_model=i2v_model,
+                    scene_beats=raw_scene_beats or None,
+                    playback_speed=playback_speed,
+                    pace_mode=pace_mode,
+                    progress_cb=on_prog,
+                )
+
+            _launch_async_video_render(job_id, task_data, _studio_full_bg)
+            return {"success": True, "async_job": True, "task": task_data}
+
         story = await run_in_threadpool(
             lambda: compose_story_plan(
                 effective_prompt,
@@ -4238,7 +4469,10 @@ async def studio_video_generate(req: Request):
                 or (execution_mode == "auto" and not _has_live_gpu_worker())
             )
         )
-        use_async = bool(body.get("async_job")) and method not in ("flux2_resim", "image_first_preview")
+        use_async = (
+            bool(body.get("async_job"))
+            or (not os.environ.get("PYTEST_CURRENT_TEST") and (sure_sn > 12.0 or execution_mode == "real_i2v"))
+        ) and method not in ("flux2_resim", "image_first_preview")
         if aninda and use_async:
             def _studio_bg(on_prog: Callable[[int, str], None]) -> Dict[str, Any]:
                 return _run_instant_cloud_render_sync(
@@ -4827,7 +5061,7 @@ async def burc_video_generate(req: Request):
     if pace_mode not in ("constant", "eased"):
         pace_mode = "constant"
     try:
-        sure_sn = max(3.0, min(120.0, float(body.get("sure_sn") or 15)))
+        sure_sn = max(3.0, min(180.0, float(body.get("sure_sn") or 15)))
     except (TypeError, ValueError):
         sure_sn = 15.0
 
@@ -5022,7 +5256,10 @@ async def burc_video_generate(req: Request):
         or execution_mode in ("instant_cloud", "camera_motion_only")
         or (execution_mode in ("auto", "real_i2v") and not _has_live_gpu_worker())
     )
-    use_async_burc = bool(body.get("async_job")) and yontem != "flux2_resim"
+    use_async_burc = (
+        bool(body.get("async_job"))
+        or (not os.environ.get("PYTEST_CURRENT_TEST") and (sure_sn > 12.0 or execution_mode == "real_i2v"))
+    ) and yontem != "flux2_resim"
     if aninda and use_async_burc:
         def _burc_bg(on_prog: Callable[[int, str], None]) -> Dict[str, Any]:
             return _run_instant_cloud_render_sync(

@@ -535,3 +535,92 @@ def test_08_async_video_job_returns_immediately_and_updates_progress(tmp_path, m
     assert "_safeJson" in lab_js and "async_job" in lab_js
 
 
+def test_09_real_60s_90s_and_180s_production_and_mixed_engine_failover(tmp_path, monkeypatch):
+    """60 sn, 90 sn gerçek MP4 uçtan uca üretim + 180 sn planlama + karışık çözünürlük (-c:v copy) doğrulaması."""
+    import hyperframes_motor as hfm
+    import ai_video_montaj as avm
+
+    src = tmp_path / "hero.png"
+    Image.new("RGB", (640, 360), (20, 80, 140)).save(src)
+
+    # 1. 180 sn (3 dk) planlama testi → 24 eşit ritimli segment
+    beats_180 = hfm._plan_i2v_beats(
+        prompt="karakter 3 dakika boyunca yürüyerek şehri geziyor",
+        duration_sec=180.0,
+        camera_motion="pan_right",
+        src=src,
+        end_image_path=None,
+        scene_beats=None,
+        max_seg_dur=8.0,
+        playback_speed=1.0,
+        constant_pace=True,
+    )
+    assert len(beats_180) == 24
+    assert abs(sum(b["target_output_sec"] for b in beats_180) - 180.0) < 0.5
+
+    # 2. 60 sn ve 90 sn gerçek FFmpeg H.264 MP4 uçtan uca üretim (GOP taşması sıfır, -c:v copy)
+    ff = hfm._ffmpeg_bin()
+    base_seg_8s = tmp_path / "base_8s.mp4"
+    r_gen = subprocess.run(
+        [ff, "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+         "-i", "testsrc2=size=320x180:rate=16:duration=8.0",
+         "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(base_seg_8s)],
+        capture_output=True, text=True, timeout=45,
+    )
+    assert r_gen.returncode == 0
+
+    class _FakeClient:
+        def __init__(self, space_id, token=None, verbose=False):
+            self.space_id = space_id
+            self.calls = 0
+
+        def predict(self, **kwargs):
+            self.calls += 1
+            out_c = tmp_path / f"gradio_{self.calls}_{id(self)}.mp4"
+            shutil.copy2(base_seg_8s, out_c)
+            return str(out_c)
+
+    fake_gradio = types.SimpleNamespace(Client=_FakeClient, handle_file=lambda p: p)
+    monkeypatch.setitem(sys.modules, "gradio_client", fake_gradio)
+    monkeypatch.setenv("HF_TOKEN", "hf_test_dummy_token")
+    monkeypatch.setattr(avm, "_hf_token", lambda: "hf_test_dummy_token")
+
+    prog_events = []
+    out_60 = tmp_path / "prod_60s.mp4"
+    res_60 = hfm.cloud_real_i2v_animate(
+        src, out_60, prompt="karakter sabit hızla yürüyor", aspect_ratio="16:9",
+        duration_sec=60.0, playback_speed=1.0, pace_mode="constant",
+        progress_cb=lambda pct, msg: prog_events.append((pct, msg)),
+    )
+    assert res_60["ok"] is True
+    assert res_60["segments"] == 8
+    assert 59.0 <= res_60["duration_sec"] <= 61.0, f"60 sn hedeften saptı: {res_60['duration_sec']}"
+    assert len(prog_events) >= 8
+
+    out_90 = tmp_path / "prod_90s.mp4"
+    res_90 = hfm.cloud_real_i2v_animate(
+        src, out_90, prompt="karakter 90 sn boyunca sabit hızla yürüyor", aspect_ratio="16:9",
+        duration_sec=90.0, playback_speed=1.0, pace_mode="constant",
+    )
+    assert res_90["ok"] is True
+    assert res_90["segments"] == 12
+    assert 88.5 <= res_90["duration_sec"] <= 91.5, f"90 sn hedeften saptı: {res_90['duration_sec']}"
+
+    # 3. Farklı çözünürlükte 2 klip (wan22↔ltx karışımı) stream-copy ile hatasız birleşir
+    seg_a = tmp_path / "mix_a.mp4"
+    seg_b = tmp_path / "mix_b.mp4"
+    _make_sample_mp4(seg_a, w=320, h=180, dur=2.0)
+    _make_sample_mp4(seg_b, w=256, h=144, dur=2.0)
+    out_mix = tmp_path / "mix_out.mp4"
+    assert hfm._concat_mp4_segments([seg_a, seg_b], out_mix, target_duration=3.5, out_size=(640, 360))
+    mix_d = hfm._probe_mp4_duration(out_mix)
+    assert 3.2 <= mix_d <= 3.7, f"Karışık motor hedef süre kaydı: {mix_d}"
+
+    # 4. lab.html 90/120/180 sn seçenekleri ve lab.js sıkıştırma + retry mevcut
+    lab_html = (ROOT / "static" / "lab.html").read_text(encoding="utf-8")
+    lab_js = (ROOT / "static" / "lab.js").read_text(encoding="utf-8")
+    assert 'value="90"' in lab_html and 'value="120"' in lab_html and 'value="180"' in lab_html
+    assert "_compressImageFileToDataUrl" in lab_js and "_authFetchWithRetry" in lab_js
+
+
+

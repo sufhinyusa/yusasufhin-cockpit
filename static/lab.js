@@ -44,6 +44,54 @@
     });
   }
 
+  function _compressImageFileToDataUrl(file, cb) {
+    var reader = new FileReader();
+    reader.onload = function (ev) {
+      var rawUrl = ev.target.result;
+      if (!file || (file.size || 0) <= 650 * 1024) {
+        cb(rawUrl);
+        return;
+      }
+      try {
+        var img = new Image();
+        img.onload = function () {
+          var maxSide = 1280;
+          var w = img.naturalWidth || img.width || 0;
+          var h = img.naturalHeight || img.height || 0;
+          if (!w || !h) { cb(rawUrl); return; }
+          var scale = Math.min(1, maxSide / Math.max(w, h));
+          var cw = Math.max(64, Math.round(w * scale));
+          var ch = Math.max(64, Math.round(h * scale));
+          var canvas = document.createElement('canvas');
+          canvas.width = cw;
+          canvas.height = ch;
+          var ctx = canvas.getContext('2d');
+          if (!ctx) { cb(rawUrl); return; }
+          ctx.drawImage(img, 0, 0, cw, ch);
+          var outUrl = canvas.toDataURL('image/jpeg', 0.88);
+          cb(outUrl && outUrl.length < rawUrl.length ? outUrl : rawUrl);
+        };
+        img.onerror = function () { cb(rawUrl); };
+        img.src = rawUrl;
+      } catch (_err) {
+        cb(rawUrl);
+      }
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function _authFetchWithRetry(url, opts, retriesLeft) {
+    var left = typeof retriesLeft === 'number' ? retriesLeft : 1;
+    return window.authFetch(url, opts).catch(function (err) {
+      if (left > 0) {
+        return new Promise(function (resolve) { setTimeout(resolve, 1800); }).then(function () {
+          return _authFetchWithRetry(url, opts, left - 1);
+        });
+      }
+      throw new Error('Sunucuya bağlanılamadı (ağ kesintisi veya Render yeniden başlatılıyor olabilir). Lütfen 15 sn sonra tekrar deneyin. [' + (err && err.message ? err.message : 'NetworkError') + ']');
+    });
+  }
+
   function showAuthGate(msg) {
     var gate = document.getElementById('labAuthGate');
     var shell = document.getElementById('labAppShell');
@@ -360,8 +408,8 @@
   }
 
   window.addStudioSceneBeat = function () {
-    if (_studioSceneBeats.length >= 11) {
-      alert('En fazla 11 ara sahne (toplam 12 sahne / 60 sn) eklenebilir.');
+    if (_studioSceneBeats.length >= 23) {
+      alert('En fazla 23 ara sahne (toplam 24 sahne / 180 sn) eklenebilir.');
       return;
     }
     _studioSceneBeats.push({
@@ -383,7 +431,7 @@
     if (!_studioSceneBeats[idx]) return;
     if (field === 'duration_sec') {
       var parsed = Number(val);
-      _studioSceneBeats[idx].duration_sec = Number.isFinite(parsed) ? Math.max(2, Math.min(30, parsed)) : 5;
+      _studioSceneBeats[idx].duration_sec = Number.isFinite(parsed) ? Math.max(2, Math.min(60, parsed)) : 5;
       _renderStudioSceneBeats();
     } else if (field === 'change_scene') {
       _studioSceneBeats[idx].change_scene = Boolean(val);
@@ -400,17 +448,15 @@
       inputEl.value = '';
       return;
     }
-    if (f.size > 10 * 1024 * 1024) {
-      alert('Ara sahne görseli en fazla 10 MB olabilir.');
+    if (f.size > 15 * 1024 * 1024) {
+      alert('Ara sahne görseli en fazla 15 MB olabilir.');
       inputEl.value = '';
       return;
     }
-    var r = new FileReader();
-    r.onload = function (ev) {
-      _studioSceneBeats[idx].image_base64 = ev.target.result;
+    _compressImageFileToDataUrl(f, function (dataUrl) {
+      _studioSceneBeats[idx].image_base64 = dataUrl;
       _renderStudioSceneBeats();
-    };
-    r.readAsDataURL(f);
+    });
   };
 
   window.loadCanvasMusicOptions = function () {
@@ -506,15 +552,13 @@
       imgInp.addEventListener('change', function () {
         var f = imgInp.files && imgInp.files[0];
         if (!f) return;
-        var r = new FileReader();
-        r.onload = function (ev) {
-          _studioVideoUploadedB64 = ev.target.result;
+        _compressImageFileToDataUrl(f, function (dataUrl) {
+          _studioVideoUploadedB64 = dataUrl;
           var w = document.getElementById('studioVideoUploadedWrap');
           var img = document.getElementById('studioVideoUploadedImg');
           if (img) img.src = _studioVideoUploadedB64;
           if (w) w.hidden = false;
-        };
-        r.readAsDataURL(f);
+        });
       });
     }
     var clr = document.getElementById('studioVideoClearImgBtn');
@@ -534,15 +578,13 @@
       endInp.addEventListener('change', function () {
         var f = endInp.files && endInp.files[0];
         if (!f) return;
-        var r = new FileReader();
-        r.onload = function (ev) {
-          _studioEndImageB64 = ev.target.result;
+        _compressImageFileToDataUrl(f, function (dataUrl) {
+          _studioEndImageB64 = dataUrl;
           var w = document.getElementById('studioEndUploadedWrap');
           var img = document.getElementById('studioEndUploadedImg');
           if (img) img.src = _studioEndImageB64;
           if (w) w.hidden = false;
-        };
-        r.readAsDataURL(f);
+        });
       });
     }
     var endClr = document.getElementById('studioEndClearImgBtn');
@@ -747,21 +789,21 @@
       var mappedExtra = _studioSceneBeats.map(function (b) {
         return {
           prompt: (b.prompt || '').trim() || promptVal || 'dynamic scene continuation',
-          duration_sec: Math.max(2, Math.min(30, Number(b.duration_sec) || 5)),
+          duration_sec: Math.max(2, Math.min(60, Number(b.duration_sec) || 5)),
           camera_motion: b.camera_motion || cameraMotion,
           change_scene: Boolean(b.change_scene),
           image_base64: b.image_base64 || null
         };
       });
       var extraSum = mappedExtra.reduce(function (acc, item) { return acc + item.duration_sec; }, 0);
-      var firstDur = duration > (extraSum + 2) ? Math.min(60, duration - extraSum) : Math.max(2, Math.min(10, duration));
+      var firstDur = duration > (extraSum + 2) ? Math.min(180, duration - extraSum) : Math.max(2, Math.min(10, duration));
       builtBeats = [{
         prompt: promptVal || 'organic coherent scene motion',
         duration_sec: firstDur,
         camera_motion: cameraMotion,
         change_scene: false
       }].concat(mappedExtra);
-      duration = Math.min(60, builtBeats.reduce(function (acc, item) { return acc + item.duration_sec; }, 0));
+      duration = Math.min(180, builtBeats.reduce(function (acc, item) { return acc + item.duration_sec; }, 0));
     }
 
     var badge = document.getElementById('studioTaskBadge');
@@ -827,11 +869,11 @@
           end_image_base64: _studioEndImageB64 || null
         };
 
-    window.authFetch(endpoint, {
+    _authFetchWithRetry(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
-    })
+    }, 1)
       .then(_safeJson)
       .then(function (res) {
         var data = res.d || {};
@@ -863,7 +905,7 @@
               '<div style="height:8px; max-width:340px; margin:8px auto; background:rgba(148,163,184,0.2); border-radius:999px; overflow:hidden;">' +
               '<div id="studioAsyncProgBar" style="height:100%; width:' + Math.max(5, Number(task.progress_pct || 5)) + '%; background:var(--site-accent); transition:width 0.4s ease;"></div>' +
               '</div>' +
-              '<div style="font-size:0.74rem; color:var(--site-text-dim);">Bilet: <code>' + esc(task.job_id) + '</code> · Uzun (60 sn) videolar arka planda kesintisiz hazırlanır.</div>' +
+              '<div style="font-size:0.74rem; color:var(--site-text-dim);">Bilet: <code>' + esc(task.job_id) + '</code> · Uzun (60–180 sn) videolar arka planda kesintisiz hazırlanır.</div>' +
               '</div>';
           }
           window.pollLabJob(task.job_id, function (guncel) {
@@ -885,7 +927,7 @@
             if (stage) {
               stage.innerHTML = '<div style="text-align:center; padding:16px; color:var(--site-danger);">❌ ' + esc(errMsg) + '</div>';
             }
-          }, 180);
+          }, 300);
           return;
         }
         if (badge) badge.textContent = '⏳ GPU Kuyruğunda';
@@ -1260,7 +1302,7 @@
         (mode === 'real_i2v' ? 'gerçek AI I2V ile canlandırılıp birleştiriliyor…' : '2D kamera önizlemesiyle birleştiriliyor…');
     }
 
-    window.authFetch('/api/studio/stitch-clips', {
+    _authFetchWithRetry('/api/studio/stitch-clips', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1270,6 +1312,7 @@
         character_bible: st.character_bible,
         aspect_ratio: st.aspect_ratio,
         render_mode: mode,
+        async_job: (mode === 'real_i2v'),
         style_preset: st.style_preset || ((document.getElementById('videoStyleSelect') || {}).value || 'cinematic_realism'),
         motion_intensity: (document.getElementById('videoMotionIntensitySelect') || {}).value || 'medium',
         lighting: (document.getElementById('videoLightingSelect') || {}).value || 'auto',
@@ -1289,7 +1332,7 @@
           };
         })
       })
-    })
+    }, 1)
       .then(_safeJson)
       .then(function (res) {
         if (!res.ok || !res.d || !res.d.success || !res.d.job) {
@@ -1297,7 +1340,25 @@
           if (hud) hud.innerHTML = '<span style="color:var(--site-danger);">❌ ' + esc((res.d && res.d.detail) || 'Film birleştirilemedi.') + '</span>';
           return;
         }
-        _renderVideoPlayer(res.d.job, token());
+        var jb = res.d.job;
+        if ((res.d.async_job || jb.status === 'uretimde') && !jb.output_url) {
+          var stg = document.getElementById('studioStageArea');
+          if (badge) badge.textContent = '⏳ Film Birleştiriliyor (%' + esc(jb.progress_pct || 5) + ')';
+          if (stg) {
+            stg.innerHTML = '<div style="text-align:center; padding:18px;"><strong>🎬 AI Film Canvas Birleştiriliyor</strong><p id="studioAsyncProgMsg" style="margin:8px 0; font-size:0.84rem; color:var(--site-accent);">' + esc(jb.message || 'Sahneler canlandırılıyor…') + '</p></div>';
+          }
+          window.pollLabJob(jb.job_id, function (g) {
+            if (badge && !g.output_url) badge.textContent = '⏳ Film Birleştiriliyor (%' + Math.max(5, Number(g.progress_pct || 10)) + ')';
+            var pm = document.getElementById('studioAsyncProgMsg');
+            if (pm && g.message) pm.textContent = g.message;
+            if (g.output_url) _renderVideoPlayer(g, token());
+          }, function (em) {
+            if (badge) badge.textContent = '❌ Birleştirme Hatası';
+            if (hud) hud.innerHTML = '<span style="color:var(--site-danger);">❌ ' + esc(em) + '</span>';
+          }, 300);
+          return;
+        }
+        _renderVideoPlayer(jb, token());
         var stage = document.getElementById('studioStageArea');
         if (stage && stage.scrollIntoView) stage.scrollIntoView({ behavior: 'smooth', block: 'center' });
       })
