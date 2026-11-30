@@ -81,10 +81,38 @@ IMAGE_MODELS: List[Dict[str, Any]] = [
 # Doğrulanmış (HF API gated=False) Görselden-Videoya (I2V) & Video modelleri
 I2V_MODELS: List[Dict[str, Any]] = [
     {
+        "id": "wan2.2-i2v-14b-lightning",
+        "repo": "Saravutw/WAN2.2_I2V_LIGHTNING_4-8step_custom",
+        "ad": "⚡ Wan 2.2 I2V 14B Lightning [BULUT] (4-Adım Gerçek AI I2V + İlk→Son Kare)",
+        "is_i2v": True,
+        "is_cloud": True,
+        "tur": "i2v_cloud",
+        "supports_flf2v": True,
+        "adim": 4,
+        "fps": 16,
+        "vram": "Bulut ZeroGPU (Anında Çalışır)",
+        "pipeline": "Wan22LightningZeroGPU",
+        "guclu": "Fabrika Yönetmen ile birebir aynı gerçek 3D piksel canlandırma (0.5–10 sn/segment, FLF2V destekli).",
+    },
+    {
+        "id": "ltx-2.5-mlx",
+        "repo": "dgrauet/ltx-2.5-mlx-q4",
+        "ad": "🍎 LTX-2.5 22B Pure MLX [YEREL MAC] (Gerçek I2V + 48 kHz Stereo Ses)",
+        "is_i2v": True,
+        "is_cloud": False,
+        "tur": "i2v_mlx",
+        "adim": 11,
+        "fps": 24,
+        "vram": "12–16 GB Apple Silicon Unified RAM",
+        "pipeline": "LTX25MLXDistilled",
+        "guclu": "Mac Fabrika üzerinde yerel Apple MLX ile senkron stereo sesli yüksek hızlı I2V üretimi.",
+    },
+    {
         "id": "wan2.1-vace-1.3b",
         "repo": "Wan-AI/Wan2.1-VACE-1.3B-diffusers",
-        "ad": "Wan 2.1 VACE 1.3B (Tutarlı Karakter R2V + İlk/Son Kare FLF2V — Higgsfield Tarzı)",
+        "ad": "🎭 Wan 2.1 VACE 1.3B [GPU] (Tutarlı Karakter R2V + İlk/Son Kare FLF2V)",
         "is_i2v": True,
+        "is_cloud": False,
         "tur": "vace",
         "supports_r2v": True,
         "supports_flf2v": True,
@@ -273,6 +301,83 @@ STYLE_PRESETS: List[Dict[str, str]] = [
         "negative_prompt": "visual clutter, photorealistic crowd, harsh shadows, noise",
         "motion_default": "calm steady studio reveal pan with subtle floating geometric parallax",
     },
+    {
+        "id": "cyberpunk_neon",
+        "ad": "🌆 Cyberpunk & Neon Gece",
+        "prompt_suffix": "high-contrast cyberpunk cinematography, rain-slicked neon magenta and cyan reflections, holographic urban skyline, anamorphic lens flare, moody wet asphalt",
+        "negative_prompt": "daylight pastel, flat lighting, lowres, blurry neon text, cartoon",
+        "motion_default": "energetic low-angle cyberpunk tracking glide through shimmering rain and neon reflections",
+    },
+    {
+        "id": "film_noir",
+        "ad": "🖤 Film Noir & Dramatik Siyah-Beyaz",
+        "prompt_suffix": "classic 1940s monochrome film noir still, stark venetian-blind shadow stripes, silver gelatin contrast, atmospheric cigarette haze, crisp dramatic lighting",
+        "negative_prompt": "colorized, neon rainbow, plastic 3d, modern smartphone, oversaturated",
+        "motion_default": "slow brooding noir camera creep through drifting dramatic shadows and moody smoke",
+    },
+    {
+        "id": "analog_35mm",
+        "ad": "🎞️ Analog 35mm Kodak Sinema",
+        "prompt_suffix": "authentic Kodak Vision3 500T 35mm celluloid film frame, organic halation glow, subtle tactile film grain, warm nostalgic highlights, natural candid cinematography",
+        "negative_prompt": "digital oversharpening, sterile CGI plastic, synthetic HDR, watermark",
+        "motion_default": "organic naturalistic 35mm handheld cinema drift with gentle breathing lens focus",
+    },
+]
+
+ASPECT_RATIOS: List[Dict[str, Any]] = [
+    {"id": "16:9", "ad": "16:9 Yatay (YouTube / Sinema)", "width": 1280, "height": 720},
+    {"id": "9:16", "ad": "9:16 Dikey (Shorts / Reels / TikTok)", "width": 720, "height": 1280},
+    {"id": "1:1", "ad": "1:1 Kare (Instagram / Feed)", "width": 720, "height": 720},
+    {"id": "4:5", "ad": "4:5 Portre (Instagram Dikey)", "width": 720, "height": 900},
+    {"id": "21:9", "ad": "21:9 Sinemaskop (Ultra Geniş)", "width": 1344, "height": 576},
+]
+
+MOTION_INTENSITIES: List[Dict[str, str]] = [
+    {"id": "low", "ad": "🍃 Sakin / İnce Hareket", "prompt": "subtle gentle restrained micro-motion, calm deliberate pacing"},
+    {"id": "medium", "ad": "🎬 Doğal Sinematik", "prompt": "natural fluid lifelike motion, balanced cinema pacing"},
+    {"id": "high", "ad": "🔥 Dinamik / Canlı", "prompt": "energetic expressive full-body and environmental motion, vivid kinetic physics"},
+    {"id": "extreme", "ad": "⚡ Aksiyon / Maksimum Hareket", "prompt": "intense high-energy dramatic action motion, sweeping dynamic momentum and wind"},
+]
+
+LIGHTING_PRESETS: List[Dict[str, str]] = [
+    {"id": "auto", "ad": "Otomatik Işık", "prompt": ""},
+    {"id": "golden_hour", "ad": "🌅 Altın Saat (Golden Hour)", "prompt": "warm golden hour sunset rim lighting, long soft cinematic shadows"},
+    {"id": "neon_night", "ad": "🌃 Neon Gece", "prompt": "vibrant cyan and magenta neon night illumination reflecting on wet surfaces"},
+    {"id": "studio_rim", "ad": "💡 Stüdyo Rim Light", "prompt": "clean crisp high-fashion studio key light with dramatic rim separation"},
+    {"id": "moody_fog", "ad": "🌫️ Sisli Dramatik", "prompt": "volumetric shafts of light cutting through moody atmospheric mist"},
+    {"id": "daylight", "ad": "☀️ Doğal Gün Işığı", "prompt": "crisp natural diffused daylight with realistic soft shadows"},
+    {"id": "candlelight", "ad": "🕯️ Sıcak Ateş / Mum Işığı", "prompt": "flickering warm amber firelight and intimate dramatic shadows"},
+]
+
+LENS_PRESETS: List[Dict[str, str]] = [
+    {"id": "auto", "ad": "Otomatik Lens", "prompt": ""},
+    {"id": "24mm_wide", "ad": "24mm Geniş Açı (Epik Mekan)", "prompt": "24mm wide-angle cinema lens with expansive environmental depth"},
+    {"id": "35mm_cinema", "ad": "35mm Sinema (Anamorfik)", "prompt": "35mm anamorphic cinema lens with subtle horizontal bokeh"},
+    {"id": "50mm_natural", "ad": "50mm Doğal Göz", "prompt": "50mm prime lens natural human perspective with smooth background roll-off"},
+    {"id": "85mm_portrait", "ad": "85mm Portre (Sığ Bokeh)", "prompt": "85mm shallow depth-of-field portrait lens isolating the subject with creamy bokeh"},
+    {"id": "macro_100mm", "ad": "100mm Makro Detay", "prompt": "100mm macro close-up cinema lens revealing fine micro-textures"},
+]
+
+PLAYBACK_SPEEDS: List[Dict[str, Any]] = [
+    {"id": "0.5", "value": 0.5, "ad": "🐢 0.5x Ağır Çekim", "prompt": "smooth deliberate slow-motion cadence, steady unhurried stride"},
+    {"id": "0.75", "value": 0.75, "ad": "🎞️ 0.75x Sinematik Yavaş", "prompt": "measured cinematic slow pace, smooth even stride"},
+    {"id": "1.0", "value": 1.0, "ad": "▶️ 1.0x Standart", "prompt": "steady natural real-time pace, uniform consistent walking cadence"},
+    {"id": "1.25", "value": 1.25, "ad": "⚡ 1.25x Akıcı Hızlı", "prompt": "brisk fluid uninterrupted pace, steady energetic stride"},
+    {"id": "1.5", "value": 1.5, "ad": "🚀 1.5x Hızlı Akış", "prompt": "fast continuous steady motion, brisk uninterrupted pace"},
+    {"id": "2.0", "value": 2.0, "ad": "⏩ 2.0x Hızlandırılmış", "prompt": "rapid continuous timelapse-like motion, constant steady speed"},
+]
+
+PACE_MODES: List[Dict[str, str]] = [
+    {
+        "id": "constant",
+        "ad": "📏 Sabit Standart Tempo (Sahne Arası Hız Sabit)",
+        "prompt": "constant uniform linear walking and movement speed from first frame to last frame, no slow-down or speed-up at scene transitions",
+    },
+    {
+        "id": "eased",
+        "ad": "🌊 Yumuşak Giriş/Çıkış (Ease-In/Out)",
+        "prompt": "gentle cinematic ease-in and ease-out motion phrasing",
+    },
 ]
 
 CAMERA_MOTIONS: List[Dict[str, str]] = [
@@ -283,7 +388,10 @@ CAMERA_MOTIONS: List[Dict[str, str]] = [
     {"id": "pan_right", "ad": "Yatay Kaydırma Sağa (Pan Right)", "prompt": "smooth horizontal tracking pan from left to right across the scene"},
     {"id": "pan_left", "ad": "Yatay Kaydırma Sola (Pan Left)", "prompt": "smooth horizontal tracking pan from right to left across the scene"},
     {"id": "crane_up", "ad": "Vinç Yükselişi (Crane Up Reveal)", "prompt": "sweeping upward cinema crane jib rise revealing the horizon and subject scale"},
+    {"id": "crane_down", "ad": "Vinç İnişi (Crane Down)", "prompt": "graceful descending cinema crane shot settling intimately onto the subject"},
     {"id": "dolly_zoom", "ad": "Vertigo / Dolly Zoom (Higgsfield)", "prompt": "dramatic Hitchcock dolly zoom vertigo perspective compression on the subject"},
+    {"id": "crash_zoom", "ad": "Hızlı Crash Zoom (Higgsfield)", "prompt": "rapid punchy dramatic crash zoom locking intensely onto the subject expression"},
+    {"id": "whip_pan", "ad": "Kamçılı Hızlı Pan (Whip Pan)", "prompt": "energetic kinetic whip pan sweeping smoothly across the scene with motion blur"},
     {"id": "fpv_drone", "ad": "FPV Drone Uçuşu (Dinamik Takip)", "prompt": "dynamic agile FPV cinema drone swooping smoothly forward through the environment"},
     {"id": "handheld_track", "ad": "El Kamerası Takip (Handheld Cinema)", "prompt": "authentic naturalistic handheld cinema tracking shot following the character motion"},
     {"id": "bullet_time", "ad": "Bullet Time / Ağır Çekim Yörünge", "prompt": "ultra slow-motion frozen moment bullet-time arc sweeping around the suspended subject"},
@@ -419,6 +527,66 @@ IMAGE_MODEL_MAP = _by_id(IMAGE_MODELS, "id")
 I2V_MODEL_MAP = _by_id(I2V_MODELS, "id")
 STYLE_MAP = _by_id(STYLE_PRESETS, "id")
 CAMERA_MAP = _by_id(CAMERA_MOTIONS, "id")
+MOTION_INTENSITY_MAP = _by_id(MOTION_INTENSITIES, "id")
+LIGHTING_MAP = _by_id(LIGHTING_PRESETS, "id")
+LENS_MAP = _by_id(LENS_PRESETS, "id")
+PACE_MODE_MAP = _by_id(PACE_MODES, "id")
+
+
+def normalize_playback_speed(speed: Any, default: float = 1.0) -> float:
+    """Video akış hızını güvenli [0.5, 2.0] aralığında sonlu float'a sabitler."""
+    import math as _math
+    try:
+        val = float(speed)
+    except (TypeError, ValueError):
+        return default
+    if not _math.isfinite(val):
+        return default
+    return round(max(0.5, min(2.0, val)), 2)
+
+
+def _match_speed_preset(speed: float) -> Dict[str, Any]:
+    return min(PLAYBACK_SPEEDS, key=lambda p: abs(float(p["value"]) - speed))
+
+
+def compose_director_modifiers(
+    *,
+    camera_motion: str = "otomatik",
+    motion_intensity: str = "medium",
+    lighting: str = "auto",
+    lens: str = "auto",
+    style_preset: str = "cinematic_realism",
+    playback_speed: float = 1.0,
+    pace_mode: str = "constant",
+) -> Tuple[str, str]:
+    """Higgsfield yönetmen kontrollerini (görsel_ek, hareket_ek) İngilizce direktif çiftine çevirir."""
+    vis_parts: List[str] = []
+    mot_parts: List[str] = []
+    stil = STYLE_MAP.get(str(style_preset or "").strip())
+    if stil and stil.get("prompt_suffix"):
+        vis_parts.append(stil["prompt_suffix"])
+    light = LIGHTING_MAP.get(str(lighting or "auto").strip())
+    if light and light.get("prompt"):
+        vis_parts.append(light["prompt"])
+    ln = LENS_MAP.get(str(lens or "auto").strip())
+    if ln and ln.get("prompt"):
+        vis_parts.append(ln["prompt"])
+    cam = CAMERA_MAP.get(str(camera_motion or "otomatik").strip())
+    if cam and cam.get("prompt"):
+        mot_parts.append(cam["prompt"])
+    elif stil and stil.get("motion_default"):
+        mot_parts.append(stil["motion_default"])
+    mi = MOTION_INTENSITY_MAP.get(str(motion_intensity or "medium").strip())
+    if mi and mi.get("prompt"):
+        mot_parts.append(mi["prompt"])
+    sp = normalize_playback_speed(playback_speed)
+    sp_preset = _match_speed_preset(sp)
+    if sp_preset.get("prompt"):
+        mot_parts.append(str(sp_preset["prompt"]))
+    pm = PACE_MODE_MAP.get(str(pace_mode or "constant").strip().lower(), PACE_MODES[0])
+    if pm.get("prompt"):
+        mot_parts.append(pm["prompt"])
+    return ", ".join(vis_parts), ", ".join(mot_parts)
 
 
 def compose_story_plan(
@@ -495,13 +663,19 @@ def compose_prompts(
 
 
 def get_full_catalog() -> Dict[str, Any]:
-    """UI kaydırmalı listeler için tüm gerçek modelleri, tarzları ve iş akışlarını döner."""
+    """UI kaydırmalı listeler için tüm gerçek modelleri, tarzları ve Higgsfield kontrollerini döner."""
     return {
         "image_models": IMAGE_MODELS,
         "i2v_models": I2V_MODELS,
         "workflows": PRODUCTION_WORKFLOWS,
         "styles": STYLE_PRESETS,
         "camera_motions": CAMERA_MOTIONS,
+        "aspect_ratios": ASPECT_RATIOS,
+        "motion_intensities": MOTION_INTENSITIES,
+        "lighting_presets": LIGHTING_PRESETS,
+        "lens_presets": LENS_PRESETS,
+        "playback_speeds": PLAYBACK_SPEEDS,
+        "pace_modes": PACE_MODES,
         "voices": GEMINI_VOICES,
     }
 

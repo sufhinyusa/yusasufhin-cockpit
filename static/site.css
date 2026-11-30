@@ -2063,6 +2063,135 @@ html[data-site-theme="saas"] .vstudio-mode-btn.active { color: #ffffff; }
   font-size: 0.78rem;
 }
 
+/* Higgsfield Director Deck & Multi-Scene Beats (v37) */
+.vstudio-ref-previews-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.vstudio-ratio-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.vstudio-mini-label {
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--site-text-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.vstudio-mini-hint {
+  font-size: 0.72rem;
+  color: var(--site-accent);
+  font-weight: 600;
+}
+
+.vstudio-higgs-deck {
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: 12px;
+  border: 1px solid var(--site-border);
+  background: color-mix(in srgb, var(--site-bg-soft) 64%, transparent);
+}
+
+.vstudio-camera-strip {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 6px;
+  margin-bottom: 8px;
+  scrollbar-width: thin;
+}
+
+.vstudio-cam-chip {
+  flex: 0 0 auto;
+  border: 1px solid var(--site-border-strong);
+  background: color-mix(in srgb, var(--site-bg-soft) 80%, transparent);
+  color: var(--site-text-dim);
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 0.73rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.14s ease;
+}
+
+.vstudio-cam-chip:hover {
+  border-color: var(--site-accent);
+  color: var(--site-text);
+}
+
+.vstudio-cam-chip.active {
+  background: var(--site-accent);
+  border-color: var(--site-accent);
+  color: #04121a;
+}
+
+.vstudio-director-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 8px;
+}
+
+.vstudio-director-row .site-field { margin-bottom: 0; }
+
+@media (max-width: 640px) {
+  .vstudio-director-row { grid-template-columns: 1fr; }
+}
+
+.vstudio-beats-panel {
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 12px;
+  border: 1px dashed var(--site-border-strong);
+  background: color-mix(in srgb, var(--site-bg-soft) 45%, transparent);
+}
+
+.vstudio-beats-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.vstudio-beat-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--site-border);
+  background: color-mix(in srgb, var(--site-bg-soft) 78%, transparent);
+}
+
+.vstudio-beat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--site-text);
+}
+
+.vstudio-beat-controls {
+  display: grid;
+  grid-template-columns: 76px 1fr auto;
+  gap: 6px;
+  align-items: center;
+}
+
+.vstudio-shot-thumb.ig { aspect-ratio: 4 / 5; max-height: 260px; }
+.vstudio-shot-thumb.cinema { aspect-ratio: 21 / 9; }
+
 .vstudio-shot-dur {
   width: 62px !important;
   padding: 3px 6px !important;

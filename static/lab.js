@@ -241,6 +241,161 @@
   var _studioEndImageB64 = null;
   var _characterVaultItems = [];
   var _canvasMusicHistoryItems = [];
+  var _studioSceneBeats = [];
+
+  var _STUDIO_CAM_LABELS = {
+    otomatik: 'Otomatik',
+    push_in: 'Push-In',
+    pull_out: 'Pull-Out',
+    orbital: '360° Orbital',
+    pan_right: 'Pan Right',
+    pan_left: 'Pan Left',
+    crane_up: 'Crane Up',
+    crane_down: 'Crane Down',
+    dolly_zoom: 'Dolly Zoom (Vertigo)',
+    crash_zoom: 'Crash Zoom',
+    whip_pan: 'Whip Pan',
+    fpv_drone: 'FPV Drone',
+    handheld_track: 'Handheld Takip',
+    bullet_time: 'Bullet Time',
+    wind_cloth_glow: 'Sabit + Rüzgar'
+  };
+
+  window.selectStudioAspect = function (ratio) {
+    var sel = document.getElementById('videoAspectSelect');
+    if (sel) sel.value = ratio;
+    var wrap = document.getElementById('vstudioRatioPills');
+    if (wrap) {
+      Array.prototype.forEach.call(wrap.querySelectorAll('.vstudio-ratio-pill'), function (btn) {
+        btn.classList.toggle('active', btn.getAttribute('data-ratio') === ratio);
+      });
+    }
+    if (_filmCanvasState) {
+      _filmCanvasState.aspect_ratio = ratio;
+      _renderFilmCanvas();
+    }
+  };
+
+  window.selectStudioCamera = function (camId) {
+    var sel = document.getElementById('videoCameraSelect');
+    if (sel) sel.value = camId;
+    var strip = document.getElementById('vstudioCameraStrip');
+    if (strip) {
+      Array.prototype.forEach.call(strip.querySelectorAll('.vstudio-cam-chip'), function (btn) {
+        btn.classList.toggle('active', btn.getAttribute('data-cam') === camId);
+      });
+    }
+    var lbl = document.getElementById('vstudioCameraActiveLabel');
+    if (lbl) lbl.textContent = _STUDIO_CAM_LABELS[camId] || camId;
+  };
+
+  function _renderStudioSceneBeats() {
+    var listEl = document.getElementById('vstudioSceneBeatsList');
+    var badgeEl = document.getElementById('vstudioBeatsTotalBadge');
+    if (!listEl) return;
+    if (!_studioSceneBeats.length) {
+      listEl.innerHTML = '';
+      if (badgeEl) badgeEl.textContent = '(tek sahne — ara sahne eklenmedi)';
+      return;
+    }
+    var rawBaseDur = Number((document.getElementById('videoDurationSelect') || {}).value || 5);
+    var baseDur = Math.max(2, Math.min(10, Number.isFinite(rawBaseDur) ? rawBaseDur : 5));
+    var total = baseDur + _studioSceneBeats.reduce(function (s, b) {
+      var bd = Number(b.duration_sec);
+      return s + (Number.isFinite(bd) ? Math.max(2, Math.min(10, bd)) : 4);
+    }, 0);
+    if (badgeEl) badgeEl.textContent = '· ' + (_studioSceneBeats.length + 1) + ' sahne (~' + total.toFixed(0) + ' sn)';
+
+    var camOpts = Object.keys(_STUDIO_CAM_LABELS).map(function (k) {
+      return { id: k, ad: _STUDIO_CAM_LABELS[k] };
+    });
+
+    listEl.innerHTML = _studioSceneBeats.map(function (b, idx) {
+      var optHtml = camOpts.map(function (c) {
+        return '<option value="' + esc(c.id) + '"' + (b.camera_motion === c.id ? ' selected' : '') + '>' + esc(c.ad) + '</option>';
+      }).join('');
+      return (
+        '<div class="vstudio-beat-card">' +
+          '<div class="vstudio-beat-head">' +
+            '<span>🎬 Sahne ' + (idx + 2) + ' (Ara Geçiş)</span>' +
+            '<div style="display:flex; gap:6px; align-items:center;">' +
+              '<label style="display:flex; align-items:center; gap:4px; font-weight:500; font-size:0.72rem; cursor:pointer; color:var(--site-text-dim);">' +
+                '<input type="checkbox"' + (b.change_scene ? ' checked' : '') + ' onchange="updateStudioSceneBeat(' + idx + ', \'change_scene\', this.checked)" style="width:auto; accent-color:var(--site-accent);" />' +
+                '<span>🔄 Yeni Mekan/Sahne</span>' +
+              '</label>' +
+              '<button type="button" class="site-chip-btn" onclick="removeStudioSceneBeat(' + idx + ')">✕</button>' +
+            '</div>' +
+          '</div>' +
+          '<input type="text" class="site-input" style="font-size:0.78rem; padding:6px 9px;" ' +
+            'placeholder="Bu aradaki yeni sahne veya eylem (ör. ayağa kalkıp dans etsin / neon yağmurlu sokağa geçsin)" ' +
+            'value="' + esc(b.prompt || '') + '" oninput="updateStudioSceneBeat(' + idx + ', \'prompt\', this.value)" />' +
+          '<div class="vstudio-beat-controls">' +
+            '<input type="number" min="2" max="30" step="1" class="site-input" style="font-size:0.75rem; padding:5px 7px;" ' +
+              'value="' + esc(b.duration_sec || 5) + '" onchange="updateStudioSceneBeat(' + idx + ', \'duration_sec\', this.value)" title="Sahne süresi (sn)" />' +
+            '<select class="site-select" style="font-size:0.75rem; padding:5px 7px;" onchange="updateStudioSceneBeat(' + idx + ', \'camera_motion\', this.value)">' + optHtml + '</select>' +
+            '<label class="site-chip-btn" style="cursor:pointer; margin:0;" title="Bu ara sahne için özel görsel yükle">' +
+              (b.image_base64 ? '✅ Görsel' : '📎 Görsel') +
+              '<input type="file" accept="image/png,image/jpeg,image/webp" class="site-hidden" onchange="uploadStudioBeatImage(' + idx + ', this)" />' +
+            '</label>' +
+          '</div>' +
+        '</div>'
+      );
+    }).join('');
+  }
+
+  window.addStudioSceneBeat = function () {
+    if (_studioSceneBeats.length >= 11) {
+      alert('En fazla 11 ara sahne (toplam 12 sahne / 60 sn) eklenebilir.');
+      return;
+    }
+    _studioSceneBeats.push({
+      prompt: '',
+      duration_sec: 5,
+      camera_motion: (document.getElementById('videoCameraSelect') || {}).value || 'otomatik',
+      change_scene: true,
+      image_base64: null
+    });
+    _renderStudioSceneBeats();
+  };
+
+  window.removeStudioSceneBeat = function (idx) {
+    _studioSceneBeats.splice(idx, 1);
+    _renderStudioSceneBeats();
+  };
+
+  window.updateStudioSceneBeat = function (idx, field, val) {
+    if (!_studioSceneBeats[idx]) return;
+    if (field === 'duration_sec') {
+      var parsed = Number(val);
+      _studioSceneBeats[idx].duration_sec = Number.isFinite(parsed) ? Math.max(2, Math.min(30, parsed)) : 5;
+      _renderStudioSceneBeats();
+    } else if (field === 'change_scene') {
+      _studioSceneBeats[idx].change_scene = Boolean(val);
+    } else {
+      _studioSceneBeats[idx][field] = String(val || '');
+    }
+  };
+
+  window.uploadStudioBeatImage = function (idx, inputEl) {
+    var f = inputEl && inputEl.files && inputEl.files[0];
+    if (!f || !_studioSceneBeats[idx]) return;
+    if (!/^image\/(png|jpeg|webp)$/i.test(f.type || '')) {
+      alert('Yalnızca PNG, JPEG veya WEBP görsel yüklenebilir.');
+      inputEl.value = '';
+      return;
+    }
+    if (f.size > 10 * 1024 * 1024) {
+      alert('Ara sahne görseli en fazla 10 MB olabilir.');
+      inputEl.value = '';
+      return;
+    }
+    var r = new FileReader();
+    r.onload = function (ev) {
+      _studioSceneBeats[idx].image_base64 = ev.target.result;
+      _renderStudioSceneBeats();
+    };
+    r.readAsDataURL(f);
+  };
 
   window.loadCanvasMusicOptions = function () {
     window.authFetch('/api/music/history?limit=20')
@@ -477,8 +632,11 @@
         ttsNote = ' · 🎙️ ' + esc(ttsObj.engine || 'TTS') + ' (' + esc(ttsObj.duration_sec || '?') + ' sn)';
       }
       var warnTxt = task.duration_warning ? ('<br>⚠️ ' + esc(task.duration_warning)) : '';
-      var simNote = task.simulasyon ? ' · 2D önizleme (gerçek AI hareket için GPU bağlayın)' : '';
-      hud.innerHTML = '✅ <code>' + esc(task.job_id) + '</code>' + esc(durText) + (kb ? ' · ' + esc(kb) : '') + ttsNote + simNote + warnTxt;
+      var motScore = (task.motion_score !== undefined && task.motion_score !== null)
+        ? (' · 🌊 Hareket: ' + Number(task.motion_score).toFixed(2) + '/255') : '';
+      var engineNote = task.kaynak ? (' · 🤖 ' + esc(task.kaynak)) : '';
+      var simNote = task.simulasyon ? ' · 2D önizleme (gerçek AI hareket için Gerçek AI Video Üret kullanın)' : '';
+      hud.innerHTML = '✅ <code>' + esc(task.job_id) + '</code>' + esc(durText) + (kb ? ' · ' + esc(kb) : '') + motScore + engineNote + ttsNote + simNote + warnTxt;
     }
     if (stage) {
       stage.innerHTML =
@@ -526,27 +684,37 @@
   window.handleStudioVideoSubmit = function (e, forcedWorkflow, approvedImageUrl, forcedExecMode) {
     if (e && e.preventDefault) e.preventDefault();
     var channel = (document.getElementById('videoChannelSelect') || {}).value || 'Tech_AI_Fabrika';
-    var workflow = forcedWorkflow || (document.getElementById('videoMethodSelect') || {}).value || 'image_first_preview';
+    var workflow = forcedWorkflow || (document.getElementById('videoMethodSelect') || {}).value || 'image_then_i2v';
     if (approvedImageUrl && workflow !== 'wan_i2v') workflow = 'wan_i2v';
-    if (!approvedImageUrl && _studioVideoUploadedB64 && workflow === 'image_first_preview') workflow = 'wan_i2v';
+    if (!approvedImageUrl && _studioVideoUploadedB64 && _studioEndImageB64 && forcedExecMode !== 'camera_motion_only') {
+      workflow = 'flf2v';
+    } else if (!approvedImageUrl && _studioVideoUploadedB64 && (workflow === 'image_first_preview' || workflow === 'image_then_i2v')) {
+      workflow = 'wan_i2v';
+    }
 
     var burcSlug = (document.getElementById('burcSignSelect') || {}).value || '';
     var rawCheckEl = document.getElementById('burcRawPromptCheck');
     var rawPrompt = rawCheckEl ? Boolean(rawCheckEl.checked) : true;
     var stylePreset = (document.getElementById('videoStyleSelect') || {}).value || 'cinematic_realism';
     var imageModel = (document.getElementById('videoImageModelSelect') || {}).value || 'flux2-klein';
-    var i2vModel = (document.getElementById('videoI2vModelSelect') || {}).value || 'wan2.1-i2v-14b';
+    var i2vModel = (document.getElementById('videoI2vModelSelect') || {}).value || 'wan2.2-i2v-14b-lightning';
     var aspect = (document.getElementById('videoAspectSelect') || {}).value || '16:9';
     var duration = Number((document.getElementById('videoDurationSelect') || {}).value || 5);
     var cameraMotion = (document.getElementById('videoCameraSelect') || {}).value || 'otomatik';
-    var voiceVal = (document.getElementById('videoVoiceSelect') || {}).value || 'Aoede';
+    var playbackSpeed = Number((document.getElementById('videoPlaybackSpeedSelect') || {}).value || 1.0);
+    if (!Number.isFinite(playbackSpeed) || playbackSpeed < 0.5 || playbackSpeed > 2.0) playbackSpeed = 1.0;
+    var paceMode = (document.getElementById('videoPaceModeSelect') || {}).value || 'constant';
+    var motionIntensity = (document.getElementById('videoMotionIntensitySelect') || {}).value || 'medium';
+    var lightingVal = (document.getElementById('videoLightingSelect') || {}).value || 'auto';
+    var lensVal = (document.getElementById('videoLensSelect') || {}).value || 'auto';
+    var voiceVal = (document.getElementById('videoVoiceSelect') || {}).value || 'none';
     var promptVal = ((document.getElementById('videoPromptInput') || {}).value || '').trim();
     var charLockVal = ((document.getElementById('videoCharLockInput') || {}).value || '').trim();
     var characterIdVal = ((document.getElementById('videoCharacterSelect') || {}).value || '').trim();
     var negVal = ((document.getElementById('videoNegPromptInput') || {}).value || '').trim();
     var sourceUrlVal = ((document.getElementById('videoSourceUrlInput') || {}).value || '').trim();
-    var execMode = forcedExecMode || (document.getElementById('videoExecModeSelect') || {}).value || 'auto';
-    if (!forcedExecMode && workflow === 'wan_i2v' && execMode === 'auto' && _liveGpuWorkersCount <= 0) {
+    var execMode = forcedExecMode || (document.getElementById('videoExecModeSelect') || {}).value || 'real_i2v';
+    if (!forcedExecMode && (workflow === 'wan_i2v' || workflow === 'image_then_i2v' || workflow === 'flf2v') && execMode === 'auto' && _liveGpuWorkersCount <= 0) {
       execMode = 'real_i2v';
     }
 
@@ -555,16 +723,40 @@
       return;
     }
 
+    var builtBeats = null;
+    if (_studioSceneBeats.length > 0 && workflow !== 'image_first_preview') {
+      var mappedExtra = _studioSceneBeats.map(function (b) {
+        return {
+          prompt: (b.prompt || '').trim() || promptVal || 'dynamic scene continuation',
+          duration_sec: Math.max(2, Math.min(30, Number(b.duration_sec) || 5)),
+          camera_motion: b.camera_motion || cameraMotion,
+          change_scene: Boolean(b.change_scene),
+          image_base64: b.image_base64 || null
+        };
+      });
+      var extraSum = mappedExtra.reduce(function (acc, item) { return acc + item.duration_sec; }, 0);
+      var firstDur = duration > (extraSum + 2) ? Math.min(60, duration - extraSum) : Math.max(2, Math.min(10, duration));
+      builtBeats = [{
+        prompt: promptVal || 'organic coherent scene motion',
+        duration_sec: firstDur,
+        camera_motion: cameraMotion,
+        change_scene: false
+      }].concat(mappedExtra);
+      duration = Math.min(60, builtBeats.reduce(function (acc, item) { return acc + item.duration_sec; }, 0));
+    }
+
     var badge = document.getElementById('studioTaskBadge');
     var hud = document.getElementById('studioHudLog');
     var stage = document.getElementById('studioStageArea');
-    if (badge) { badge.textContent = '⏳ İşleniyor…'; badge.className = 'site-badge site-badge-auto'; }
+    if (badge) { badge.textContent = '⏳ Gerçek AI Video Üretiliyor…'; badge.className = 'site-badge site-badge-auto'; }
     if (hud) {
-      hud.innerHTML = '⏳ ' + esc(aspect) + ' · ' + esc(duration) + ' sn · ' + esc(workflow);
+      var beatInfo = builtBeats ? (' · ' + builtBeats.length + ' sahne') : '';
+      var speedInfo = ' · ⏩ ' + playbackSpeed.toFixed(2).replace(/\.00$/, '.0') + 'x (' + (paceMode === 'eased' ? 'Yumuşak' : 'Sabit Hız') + ')';
+      hud.innerHTML = '⏳ ' + esc(aspect) + ' · ' + esc(duration) + ' sn' + beatInfo + esc(speedInfo) + ' · ' + esc(i2vModel) + ' · ' + esc(_STUDIO_CAM_LABELS[cameraMotion] || cameraMotion);
     }
     _setSteps(1, 2);
 
-    var useBurcEndpoint = Boolean(burcSlug) && workflow !== 'product_launch' && workflow !== 'hyperframes_motion' && workflow !== 'vace_r2v' && workflow !== 'flf2v';
+    var useBurcEndpoint = Boolean(burcSlug) && !builtBeats && workflow !== 'product_launch' && workflow !== 'hyperframes_motion' && workflow !== 'vace_r2v' && workflow !== 'flf2v';
     var endpoint = useBurcEndpoint ? '/api/burc/video/generate' : '/api/studio/video/generate';
     var payload = useBurcEndpoint
       ? {
@@ -578,6 +770,8 @@
           method: workflow === 'image_first_preview' ? 'flux2_resim' : workflow,
           execution_mode: execMode,
           camera_motion: cameraMotion,
+          playback_speed: playbackSpeed,
+          pace_mode: paceMode,
           voice: voiceVal,
           character_lock: charLockVal,
           image_base64: approvedImageUrl ? null : _studioVideoUploadedB64,
@@ -595,6 +789,12 @@
           aspect_ratio: aspect,
           duration: duration,
           camera_motion: cameraMotion,
+          playback_speed: playbackSpeed,
+          pace_mode: paceMode,
+          motion_intensity: motionIntensity,
+          lighting: lightingVal,
+          lens: lensVal,
+          scene_beats: builtBeats,
           prompt: promptVal || 'organic coherent scene motion from reference image',
           character_id: characterIdVal || null,
           character_lock: charLockVal,
@@ -603,7 +803,7 @@
           voice: voiceVal,
           image_base64: approvedImageUrl ? null : _studioVideoUploadedB64,
           input_image_url: approvedImageUrl || null,
-          end_image_base64: (workflow === 'flf2v' && _studioEndImageB64) ? _studioEndImageB64 : null
+          end_image_base64: _studioEndImageB64 || null
         };
 
     window.authFetch(endpoint, {
@@ -719,7 +919,7 @@
     var st = _filmCanvasState;
     var tk = token();
     var ratio = st.aspect_ratio || '16:9';
-    var thumbCls = ratio === '9:16' ? ' portrait' : (ratio === '1:1' ? ' square' : '');
+    var thumbCls = ratio === '9:16' ? ' portrait' : (ratio === '1:1' ? ' square' : (ratio === '4:5' ? ' ig' : (ratio === '21:9' ? ' cinema' : '')));
     var totalDur = _canvasTotalDuration().toFixed(1);
     var drawnCount = st.scenes.filter(function (s) { return Boolean(s.preview_image_url); }).length;
 
@@ -737,6 +937,12 @@
         : '<div style="text-align:center; padding:14px; color:var(--site-text-faint); font-size:0.78rem;">' +
             (sc.busy ? '⏳ Çiziliyor…' : '🖼️ Henüz çizilmedi') + '</div>';
 
+      var shotCam = sc.camera_motion || st.camera_motion || 'otomatik';
+      var shotTr = sc.transition || 'cut';
+      var camSelOpts = Object.keys(_STUDIO_CAM_LABELS).map(function (k) {
+        return '<option value="' + esc(k) + '"' + (shotCam === k ? ' selected' : '') + '>' + esc(_STUDIO_CAM_LABELS[k]) + '</option>';
+      }).join('');
+
       var chatBlock = sc.chatOpen
         ? '<div class="vstudio-shot-chat">' +
             '<input type="text" class="site-input" id="canvasShotChatInp_' + idx + '" style="font-size:0.78rem; padding:7px 10px;" ' +
@@ -753,13 +959,20 @@
         '<div class="vstudio-shot-meta">' +
           '<strong>' + esc((idx + 1) + '. ' + (sc.title || ('Sahne ' + (idx + 1)))) + '</strong>' +
           '<label style="display:flex; align-items:center; gap:4px; color:var(--site-text-dim);">' +
-            '<input type="number" min="1.5" max="15" step="0.5" class="site-input vstudio-shot-dur" value="' + esc(sc.duration_sec || 3) + '" onchange="updateCanvasShotDuration(' + idx + ', this.value)" />sn' +
+            '<input type="number" min="1.5" max="10" step="0.5" class="site-input vstudio-shot-dur" value="' + esc(sc.duration_sec || 4) + '" onchange="updateCanvasShotDuration(' + idx + ', this.value)" />sn' +
           '</label>' +
+        '</div>' +
+        '<div style="display:grid; grid-template-columns:1fr auto; gap:6px;">' +
+          '<select class="site-select" style="font-size:0.72rem; padding:4px 6px;" onchange="updateCanvasShotCamera(' + idx + ', this.value)" title="Sahne kamera hareketi">' + camSelOpts + '</select>' +
+          '<select class="site-select" style="font-size:0.72rem; padding:4px 6px;" onchange="updateCanvasShotTransition(' + idx + ', this.value)" title="Sonraki sahneye geçiş">' +
+            '<option value="cut"' + (shotTr === 'cut' ? ' selected' : '') + '>✂️ Kesme</option>' +
+            '<option value="morph"' + (shotTr === 'morph' ? ' selected' : '') + '>✨ Morf (FLF2V)</option>' +
+          '</select>' +
         '</div>' +
         '<div style="display:flex; gap:6px; flex-wrap:wrap;">' +
           '<button type="button" class="site-chip-btn" onclick="renderCanvasShot(' + idx + ')"' + (sc.busy ? ' disabled' : '') + '>' + (sc.preview_image_url ? '🔄 Yeniden' : '⚡ Çiz') + '</button>' +
           '<button type="button" class="site-chip-btn" onclick="toggleCanvasShotChat(' + idx + ')">✏️ Düzenle</button>' +
-          (sc.preview_image_url ? '<button type="button" class="site-chip-btn" onclick="animateCanvasShot(' + idx + ')">🎬 I2V</button>' : '') +
+          (sc.preview_image_url ? '<button type="button" class="site-chip-btn" onclick="animateCanvasShot(' + idx + ')">🎬 Gerçek I2V</button>' : '') +
         '</div>' +
         (sc.error ? '<div style="font-size:0.72rem; color:var(--site-danger);">' + esc(sc.error) + '</div>' : '') +
         chatBlock +
@@ -776,12 +989,13 @@
         '</div>' +
         '<div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">' +
           '<div class="vstudio-ratio-pills" role="group" aria-label="Film en-boy oranı">' +
-            ['16:9', '9:16', '1:1'].map(function (r) {
+            ['16:9', '9:16', '1:1', '4:5', '21:9'].map(function (r) {
               return '<button type="button" class="vstudio-ratio-pill' + (ratio === r ? ' active' : '') + '" onclick="setFilmCanvasAspect(\'' + r + '\')">' + r + '</button>';
             }).join('') +
           '</div>' +
           '<button type="button" class="site-btn site-btn-ghost" style="padding:7px 12px; font-size:0.8rem;" onclick="renderAllCanvasShots()">⚡ Tüm Sahneleri Çiz (' + drawnCount + '/' + st.scenes.length + ')</button>' +
-          '<button type="button" class="site-btn site-btn-primary" style="padding:7px 14px; font-size:0.8rem;" onclick="stitchFilmCanvas()">🎬 Filmi Birleştir (MP4)</button>' +
+          '<button type="button" class="site-btn site-btn-primary" style="padding:7px 14px; font-size:0.8rem;" onclick="stitchFilmCanvas(\'real_i2v\')">🎬 Gerçek AI I2V ile Birleştir</button>' +
+          '<button type="button" class="site-btn site-btn-ghost" style="padding:7px 12px; font-size:0.78rem;" onclick="stitchFilmCanvas(\'camera_preview\')">⚡ 2D Önizleme</button>' +
         '</div>' +
       '</div>' +
       charChipsHtml +
@@ -824,12 +1038,18 @@
     _filmCanvasState.scenes[idx].duration_sec = n;
     _renderFilmCanvas();
   };
+  window.updateCanvasShotCamera = function (idx, val) {
+    if (!_filmCanvasState || !_filmCanvasState.scenes[idx]) return;
+    _filmCanvasState.scenes[idx].camera_motion = String(val || 'otomatik');
+  };
+  window.updateCanvasShotTransition = function (idx, val) {
+    if (!_filmCanvasState || !_filmCanvasState.scenes[idx]) return;
+    _filmCanvasState.scenes[idx].transition = String(val || 'cut');
+  };
   window.setFilmCanvasAspect = function (ratio) {
     if (!_filmCanvasState) return;
     _filmCanvasState.aspect_ratio = ratio;
-    var sel = document.getElementById('videoAspectSelect');
-    if (sel) sel.value = ratio;
-    _renderFilmCanvas();
+    window.selectStudioAspect(ratio);
   };
   window.toggleCanvasShotChat = function (idx) {
     if (!_filmCanvasState || !_filmCanvasState.scenes[idx]) return;
@@ -964,9 +1184,10 @@
     window.handleStudioVideoSubmit(null, 'wan_i2v', sc.preview_image_url, mod);
   };
 
-  window.stitchFilmCanvas = function () {
+  window.stitchFilmCanvas = function (renderMode) {
     if (!_filmCanvasState || !_filmCanvasState.scenes.length) return;
     var st = _filmCanvasState;
+    var mode = renderMode || 'real_i2v';
     var readyShots = st.scenes.filter(function (s) { return Boolean(s.preview_image_url); });
     if (!readyShots.length) {
       alert('Önce "Tüm Sahneleri Çiz" ile sahne görsellerini oluşturun.');
@@ -974,8 +1195,14 @@
     }
     var badge = document.getElementById('studioTaskBadge');
     var hud = document.getElementById('studioHudLog');
-    if (badge) { badge.textContent = '🎬 Film Birleştiriliyor…'; badge.className = 'site-badge site-badge-auto'; }
-    if (hud) hud.innerHTML = '⏳ ' + readyShots.length + ' sahne (' + _canvasTotalDuration().toFixed(1) + ' sn) tek MP4 filmde birleştiriliyor…';
+    if (badge) {
+      badge.textContent = (mode === 'real_i2v') ? '🎬 Gerçek AI I2V Film Üretiliyor…' : '⚡ 2D Önizleme Birleştiriliyor…';
+      badge.className = 'site-badge site-badge-auto';
+    }
+    if (hud) {
+      hud.innerHTML = '⏳ ' + readyShots.length + ' sahne (' + _canvasTotalDuration().toFixed(1) + ' sn) ' +
+        (mode === 'real_i2v' ? 'gerçek AI I2V ile canlandırılıp birleştiriliyor…' : '2D kamera önizlemesiyle birleştiriliyor…');
+    }
 
     window.authFetch('/api/studio/stitch-clips', {
       method: 'POST',
@@ -986,14 +1213,23 @@
         narration_text: st.narration_text,
         character_bible: st.character_bible,
         aspect_ratio: st.aspect_ratio,
-        voice: (document.getElementById('videoVoiceSelect') || {}).value || 'Aoede',
+        render_mode: mode,
+        style_preset: st.style_preset || ((document.getElementById('videoStyleSelect') || {}).value || 'cinematic_realism'),
+        motion_intensity: (document.getElementById('videoMotionIntensitySelect') || {}).value || 'medium',
+        lighting: (document.getElementById('videoLightingSelect') || {}).value || 'auto',
+        lens: (document.getElementById('videoLensSelect') || {}).value || 'auto',
+        playback_speed: Number((document.getElementById('videoPlaybackSpeedSelect') || {}).value || 1.0) || 1.0,
+        pace_mode: (document.getElementById('videoPaceModeSelect') || {}).value || 'constant',
+        i2v_model: (document.getElementById('videoI2vModelSelect') || {}).value || 'wan2.2-i2v-14b-lightning',
+        voice: (document.getElementById('videoVoiceSelect') || {}).value || 'none',
         music_job_id: st.music_job_id || ((document.getElementById('canvasBgMusicSelect') || {}).value || '') || null,
         shots: readyShots.map(function (s) {
           return {
             preview_image_url: s.preview_image_url,
-            duration_sec: Number(s.duration_sec) || 3.5,
-            camera_motion: st.camera_motion || 'otomatik',
-            motion_prompt: s.motion_prompt || ''
+            duration_sec: Number(s.duration_sec) || 4.0,
+            camera_motion: s.camera_motion || st.camera_motion || 'otomatik',
+            motion_prompt: s.motion_prompt || '',
+            transition: s.transition || 'cut'
           };
         })
       })

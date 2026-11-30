@@ -54,6 +54,10 @@ def _cozunurluk(aspect_ratio: str) -> Tuple[int, int]:
         return 720, 1280
     if oran == "1:1":
         return 720, 720
+    if oran == "4:5":
+        return 720, 900
+    if oran == "21:9":
+        return 1344, 576
     return 1280, 720
 
 
@@ -101,55 +105,84 @@ def _kamera_kanonik(camera_motion: str) -> str:
     }.get(cam, cam)
 
 
-def _kamera_kare_durumu(camera_motion: str, u: float) -> Tuple[float, float, float, float]:
+def _normalize_speed(speed: Any, default: float = 1.0) -> float:
+    """Video akış hızını güvenli [0.5, 2.0] aralığında sonlu float'a sabitler."""
+    try:
+        val = float(speed)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val):
+        return default
+    return round(max(0.5, min(2.0, val)), 2)
+
+
+def _kamera_kare_durumu(
+    camera_motion: str,
+    u: float,
+    *,
+    constant_pace: bool = True,
+    playback_speed: float = 1.0,
+) -> Tuple[float, float, float, float]:
     """0..1 zaman oranı için kayan noktalı (zoom, cx_norm, cy_norm, aci_derece) döner.
 
-    Sinüzoidal S-eğrisi (smoothstep: 0.5 - 0.5*cos(pi*u)) ile yumuşak hızlanma/yavaşlama sağlar.
+    `constant_pace=True` (varsayılan): sahneden sahneye geçerken hızlanma/yavaşlama
+    olmaması için doğrusal sabit hız (`prog = t`) kullanır.
+    `constant_pace=False`: sinüzoidal smoothstep (`0.5 - 0.5*cos(pi*t)`) uygular.
     """
     cam = _kamera_kanonik(camera_motion)
     t = max(0.0, min(1.0, float(u)))
-    ease = 0.5 - 0.5 * math.cos(math.pi * t)
+    prog = t if constant_pace else (0.5 - 0.5 * math.cos(math.pi * t))
+    sp = _normalize_speed(playback_speed)
+    z_amp = min(0.36, 0.18 * sp)
+    p_span = min(0.92, 0.72 * sp)
+    p_start = 0.5 - p_span * 0.5
 
     if cam in ("locked", "static", "sabit", "wind_cloth_glow"):
         return (1.0, 0.5, 0.5, 0.0)
     if cam == "pull_out":
-        return (1.18 - 0.18 * ease, 0.5, 0.5, 0.0)
+        return (1.0 + z_amp - z_amp * prog, 0.5, 0.5, 0.0)
     if cam == "pan_right":
-        return (1.16, 0.04 + 0.92 * ease, 0.5, 0.0)
+        return (1.16, p_start + p_span * prog, 0.5, 0.0)
     if cam == "pan_left":
-        return (1.16, 0.96 - 0.92 * ease, 0.5, 0.0)
+        return (1.16, (p_start + p_span) - p_span * prog, 0.5, 0.0)
     if cam == "crane_up":
-        return (1.14 + 0.04 * ease, 0.5, 0.95 - 0.90 * ease, 0.0)
+        return (1.14 + 0.04 * prog, 0.5, (p_start + p_span) - p_span * prog, 0.0)
     if cam == "crane_down":
-        return (1.18 - 0.04 * ease, 0.5, 0.05 + 0.90 * ease, 0.0)
+        return (1.18 - 0.04 * prog, 0.5, p_start + p_span * prog, 0.0)
     if cam == "dolly_zoom":
-        return (1.0 + 0.28 * ease, 0.5, 0.52 - 0.06 * ease, 0.0)
+        return (1.0 + min(0.40, 0.26 * sp) * prog, 0.5, 0.52 - 0.06 * prog, 0.0)
     if cam == "orbital":
+        phase = t * sp
         return (
-            1.16 + 0.04 * math.sin(math.pi * t),
-            0.5 + 0.44 * math.sin(math.pi * t - math.pi / 2.0),
-            0.5 + 0.16 * math.sin(2.0 * math.pi * t),
-            1.1 * math.sin(2.0 * math.pi * t),
+            1.16 + 0.04 * math.sin(math.pi * phase),
+            0.5 + 0.44 * math.sin(math.pi * phase - math.pi / 2.0),
+            0.5 + 0.16 * math.sin(2.0 * math.pi * phase),
+            1.1 * math.sin(2.0 * math.pi * phase),
         )
     if cam == "fpv_drone":
+        phase = t * sp
         return (
-            1.08 + 0.22 * ease,
-            0.5 + 0.34 * math.sin(2.0 * math.pi * t),
-            0.62 - 0.24 * ease,
-            2.0 * math.sin(2.0 * math.pi * t),
+            1.08 + min(0.32, 0.22 * sp) * prog,
+            0.5 + 0.34 * math.sin(2.0 * math.pi * phase),
+            0.62 - 0.24 * prog,
+            2.0 * math.sin(2.0 * math.pi * phase),
         )
     if cam == "handheld_track":
+        phase = t * sp
         return (
             1.14,
-            0.30 + 0.40 * ease + 0.04 * math.sin(4.0 * math.pi * t),
-            0.50 + 0.05 * math.cos(3.0 * math.pi * t),
-            0.65 * math.sin(3.0 * math.pi * t),
+            0.30 + 0.40 * prog + 0.04 * math.sin(4.0 * math.pi * phase),
+            0.50 + 0.05 * math.cos(3.0 * math.pi * phase),
+            0.65 * math.sin(3.0 * math.pi * phase),
         )
     if cam == "whip_pan":
-        fast = 0.5 - 0.5 * math.cos(math.pi * min(1.0, t * 1.35))
+        fast = min(1.0, t * 1.35 * sp) if constant_pace else (0.5 - 0.5 * math.cos(math.pi * min(1.0, t * 1.35)))
         return (1.20, 0.02 + 0.96 * fast, 0.5, 0.0)
+    if cam == "crash_zoom":
+        fast = min(1.0, t * 1.6 * sp) if constant_pace else (0.5 - 0.5 * math.cos(math.pi * min(1.0, t * 1.6)))
+        return (1.0 + 0.34 * fast, 0.5, 0.5, 0.0)
     # push_in / otomatik
-    return (1.0 + 0.18 * ease, 0.5, 0.5, 0.0)
+    return (1.0 + z_amp * prog, 0.5, 0.5, 0.0)
 
 
 def render_smooth_camera_clip(
@@ -162,6 +195,8 @@ def render_smooth_camera_clip(
     fps: int = 30,
     audio_path: Optional[Path] = None,
     ass_path: Optional[Path] = None,
+    playback_speed: float = 1.0,
+    pace_mode: str = "constant",
 ) -> Dict[str, Any]:
     """IEEE-754 float64 alt-piksel afin dönüşümle (sıfır adım atlama) 30fps akıcı kamera klibi üretir.
 
@@ -200,14 +235,8 @@ def render_smooth_camera_clip(
         top = (ih - nh) // 2
         im = im.crop((0, top, iw, top + nh))
     iw, ih = im.size
+
     on_render = bool(os.environ.get("RENDER") or os.environ.get("RENDER_SERVICE_ID"))
-    if on_render:
-        # Render 0.1-vCPU üzerinde L2 önbellek dostu tek ön-ölçekleme (zoom <=1.32 için tam keskinlik)
-        max_sw = max(w + 256, int(round(w * 1.35)))
-        if iw > max_sw:
-            max_sh = max(2, int(round(ih * (max_sw / iw))))
-            im = im.resize((max_sw, max_sh), Image.Resampling.LANCZOS)
-            iw, ih = im.size
     resample = Image.Resampling.BILINEAR if (on_render or n_frames > 360) else Image.Resampling.BICUBIC
     ff = _ffmpeg_bin()
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -236,7 +265,7 @@ def render_smooth_camera_clip(
         else:
             cmd += ["-map", "0:v:0", "-an"]
 
-        preset = "ultrafast" if on_render else "veryfast"
+        preset = "ultrafast" if (on_render and sure > 30.0) else "veryfast"
         cmd += [
             "-c:v", "libx264", "-preset", preset, "-tune", "film", "-crf", "20",
             "-threads", "1" if on_render else "0",
@@ -260,8 +289,12 @@ def render_smooth_camera_clip(
                 denom = max(1, n_frames - 1)
                 ox_c = (w - 1) * 0.5
                 oy_c = (h - 1) * 0.5
+                const_pace = str(pace_mode or "constant").strip().lower() != "eased"
+                sp_val = _normalize_speed(playback_speed)
                 for i in range(n_frames):
-                    z, cx_n, cy_n, ang_deg = _kamera_kare_durumu(cam, i / denom)
+                    z, cx_n, cy_n, ang_deg = _kamera_kare_durumu(
+                        cam, i / denom, constant_pace=const_pace, playback_speed=sp_val
+                    )
                     crop_w = iw / z
                     crop_h = ih / z
                     sx_c = crop_w * 0.5 + (iw - crop_w) * cx_n
@@ -310,11 +343,18 @@ def render_smooth_camera_clip(
     return {"ok": True, "path": out, "fps": eff_fps, "frames": n_frames, "resolution": f"{w}x{h}"}
 
 
-def _kamera_filtre_ifadesi(camera_motion: str, kare: int, genislik: int, yukseklik: int) -> str:
+def _kamera_filtre_ifadesi(
+    camera_motion: str,
+    kare: int,
+    genislik: int,
+    yukseklik: int,
+    *,
+    constant_pace: bool = True,
+) -> str:
     """Seçili kamera hareketi için 4× üst-örneklemeli (alt-piksel) 30fps FFmpeg `zoompan` filtresi üretir."""
     cam = _kamera_kanonik(camera_motion)
     k = max(30, kare)
-    ease = f"(0.5-0.5*cos(PI*on/{k}))"
+    ease = f"(on/{k})" if constant_pace else f"(0.5-0.5*cos(PI*on/{k}))"
     if cam in ("locked", "static", "sabit", "wind_cloth_glow"):
         # GERÇEK kilitli kare: zum yok, pan yok, sin/cos kamera kayması yok.
         z = "1.0"
@@ -469,44 +509,86 @@ function recordHyperFrames() {{
     return hedef_html
 
 
-def _extract_last_frame(mp4_path: Path, out_png: Path) -> Optional[Path]:
-    """Bir MP4 klibinin son karesini PNG olarak çıkarır (last-frame I2V zincirleme için)."""
+def _probe_mp4_duration(mp4_path: Path) -> float:
+    """MP4 klibinin gerçek süresini (sn) okur; okunamazsa 0.0 döner."""
+    try:
+        from video_render import video_kalite_denetle
+        info = video_kalite_denetle(mp4_path) or {}
+        d = float(info.get("sure_sn") or 0.0)
+        return d if math.isfinite(d) and d > 0.0 else 0.0
+    except Exception:
+        return 0.0
+
+
+def _extract_last_frame(
+    mp4_path: Path,
+    out_png: Path,
+    *,
+    offset_from_end: float = 0.20,
+) -> Optional[Path]:
+    """Bir MP4 klibinin sonundan hafifçe önce (hareket hızı düşmeden) kare çıkarır."""
     ff = _ffmpeg_bin()
     out_png.parent.mkdir(parents=True, exist_ok=True)
-    r = subprocess.run(
-        [ff, "-y", "-hide_banner", "-loglevel", "error", "-sseof", "-0.08", "-i", str(mp4_path),
-         "-vframes", "1", "-q:v", "2", str(out_png)],
-        capture_output=True, text=True, timeout=30,
-    )
-    if r.returncode == 0 and out_png.is_file() and out_png.stat().st_size > 1000:
-        return out_png
+    off = max(0.05, min(0.40, float(offset_from_end or 0.20)))
+    for try_off in (off, 0.06):
+        r = subprocess.run(
+            [ff, "-y", "-hide_banner", "-loglevel", "error", "-sseof", f"-{try_off:.2f}", "-i", str(mp4_path),
+             "-vframes", "1", "-q:v", "2", str(out_png)],
+            capture_output=True, text=True, timeout=30,
+        )
+        if r.returncode == 0 and out_png.is_file() and out_png.stat().st_size > 1000:
+            return out_png
     return None
 
 
-def _concat_mp4_segments(segment_paths: List[Path], out_mp4: Path, target_duration: Optional[float] = None) -> bool:
-    """Ardışık I2V kliplerini pürüzsüz birleştirir ve hedef sürede tam kırpar."""
+def _concat_mp4_segments(
+    segment_paths: List[Path],
+    out_mp4: Path,
+    target_duration: Optional[float] = None,
+    *,
+    playback_speed: float = 1.0,
+    constant_pace: bool = True,
+    target_fps: int = 24,
+) -> bool:
+    """Ardışık I2V kliplerini sabit FPS, sınır yavaşlama kırpması ve tek tip akış hızıyla birleştirir."""
     if not segment_paths:
         return False
     ff = _ffmpeg_bin()
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    sp = _normalize_speed(playback_speed)
+    fps_val = max(16, min(60, int(target_fps or 24)))
+    pts_expr = f"setpts=(PTS-STARTPTS)/{sp:.4f},fps={fps_val}"
+
     if len(segment_paths) == 1:
-        cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", str(segment_paths[0])]
+        cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", str(segment_paths[0]), "-vf", pts_expr]
         if target_duration and target_duration > 0:
             cmd += ["-t", f"{target_duration:.3f}"]
-        cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "22", "-pix_fmt", "yuv420p", "-an", str(out_mp4)]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-threads", "1", "-crf", "21", "-pix_fmt", "yuv420p", "-an", "-movflags", "+faststart", str(out_mp4)]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         return r.returncode == 0 and out_mp4.is_file()
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="hf_chain_"))
     try:
         norm_list: List[Path] = []
-        for i, sp in enumerate(segment_paths):
+        n_seg = len(segment_paths)
+        for i, spath in enumerate(segment_paths):
             norm = tmp_dir / f"seg_{i}.mp4"
+            vf = pts_expr
+            if constant_pace:
+                seg_dur = _probe_mp4_duration(spath)
+                if seg_dur > 1.5:
+                    # Sahne sınırındaki başlangıç ivmelenmesi (0.08s) ve bitiş yavaşlama
+                    # kuyruğunu (0.12s) kırparak yürüyüş temposunu sahne arası sabit tut
+                    t_start = 0.08 if i > 0 else 0.0
+                    t_end = (seg_dur - 0.12) if (i < n_seg - 1) else seg_dur
+                    if t_end - t_start >= 0.6:
+                        vf = f"trim=start={t_start:.3f}:end={t_end:.3f},{pts_expr}"
             rn = subprocess.run(
-                [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", str(sp),
-                 "-r", "30", "-c:v", "libx264", "-preset", "veryfast", "-tune", "film", "-threads", "1", "-crf", "21",
+                [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", str(spath),
+                 "-vf", vf,
+                 "-c:v", "libx264", "-preset", "veryfast", "-tune", "film", "-threads", "1", "-crf", "21",
                  "-pix_fmt", "yuv420p", "-an", str(norm)],
-                capture_output=True, text=True, timeout=120,
+                capture_output=True, text=True, timeout=180,
             )
             if rn.returncode == 0 and norm.is_file():
                 norm_list.append(norm)
@@ -517,8 +599,8 @@ def _concat_mp4_segments(segment_paths: List[Path], out_mp4: Path, target_durati
         cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(list_txt)]
         if target_duration and target_duration > 0:
             cmd += ["-t", f"{target_duration:.3f}"]
-        cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "22", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_mp4)]
-        r2 = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-threads", "1", "-crf", "21", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_mp4)]
+        r2 = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
         return r2.returncode == 0 and out_mp4.is_file()
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -533,6 +615,8 @@ def instant_i2v_motion(
     duration_sec: float = 5.0,
     audio_path: Optional[Path] = None,
     ass_path: Optional[Path] = None,
+    playback_speed: float = 1.0,
+    pace_mode: str = "constant",
 ) -> Dict[str, Any]:
     """Onaylı bir görselden seçilen sürede tam akıcı kamera hareketli (orbit/push/pan) MP4 üretir.
 
@@ -546,6 +630,8 @@ def instant_i2v_motion(
 
     w, h = _cozunurluk(aspect_ratio)
     sure = max(3.0, min(180.0, float(duration_sec or 5.0)))
+    sp = _normalize_speed(playback_speed)
+    const_pace = str(pace_mode or "constant").strip().lower() != "eased"
     out.parent.mkdir(parents=True, exist_ok=True)
 
     # 1. Öncelik: Gerçek float64 alt-piksel 30fps akıcı kamera motoru (sıfır adım atlama)
@@ -555,13 +641,15 @@ def instant_i2v_motion(
         fps=30,
         audio_path=audio_path if audio_path is not None else Path("__silent__"),
         ass_path=ass_path,
+        playback_speed=sp,
+        pace_mode=pace_mode,
     )
     if not smooth_res.get("ok"):
         # Yedek: 4× üst-örneklemeli tek-kare 30fps FFmpeg zoompan
         kare = max(30, int(round(sure * 30)))
         ff = _ffmpeg_bin()
         gecici = out.with_name(f".{out.stem}.{time.time_ns()}.part.mp4")
-        vf_parts = [_kamera_filtre_ifadesi(camera_motion, kare, w, h)]
+        vf_parts = [_kamera_filtre_ifadesi(camera_motion, kare, w, h, constant_pace=const_pace)]
         if ass_path and Path(ass_path).is_file():
             kacis = str(Path(ass_path)).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
             vf_parts.append(f"subtitles=filename='{kacis}'")
@@ -613,6 +701,309 @@ def instant_i2v_motion(
     }
 
 
+WAN22_LIGHTNING_SPACE = os.getenv(
+    "KOVA_AI_I2V_SPACE", "Saravutw/WAN2.2_I2V_LIGHTNING_4-8step_custom"
+)
+LTX_DISTILLED_SPACE = "Lightricks/ltx-video-distilled"
+
+_TR_ACTION_HINTS: Tuple[Tuple[str, str], ...] = (
+    ("ayağa kalk", "person standing up smoothly with natural full-body physics"),
+    ("dans", "person dancing joyfully and rhythmically with lively natural arm and body motion"),
+    ("el salla", "friendly natural hand waving toward the camera"),
+    ("gülümse", "warm natural smiling facial expression"),
+    ("gülsün", "joyful expressive laughter with natural shoulder movement"),
+    ("yürü", "natural relaxed walking forward through the scene"),
+    ("koş", "energetic dynamic running motion"),
+    ("zıpla", "lively joyful jumping motion with natural gravity"),
+    ("alkış", "enthusiastic hand clapping gesture"),
+    ("dön", "smooth graceful turning motion"),
+    ("rüzgar", "gentle breeze rippling hair and clothing naturally"),
+    ("yağmur", "falling glistening raindrops with wet light reflections"),
+    ("ateş", "flickering warm flames and floating embers"),
+    ("su", "shimmering flowing water with dynamic realistic splashes"),
+    ("konuş", "person speaking expressively with natural lip and head motion"),
+)
+
+
+def _prepare_aspect_image(src: Path, dst: Path, target_w: int, target_h: int, max_side: int = 832) -> Path:
+    """Referans kareyi seçilen en-boy oranına (9:16, 16:9, 1:1, 4:5, 21:9) bozmadan kırpıp ölçekler."""
+    try:
+        from PIL import Image, ImageOps
+        with Image.open(src) as im:
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            scale = min(1.0, float(max_side) / float(max(target_w, target_h)))
+            ow = max(128, (int(round(target_w * scale)) // 16) * 16)
+            oh = max(128, (int(round(target_h * scale)) // 16) * 16)
+            framed = ImageOps.fit(im, (ow, oh), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            framed.save(dst, "PNG")
+            return dst
+    except Exception:
+        return src
+
+
+def _extract_first_gradio_file(obj: Any) -> Optional[Path]:
+    if isinstance(obj, str) and os.path.isfile(obj):
+        return Path(obj)
+    if isinstance(obj, (list, tuple)):
+        for it in obj:
+            found = _extract_first_gradio_file(it)
+            if found is not None:
+                return found
+    if isinstance(obj, dict):
+        for k in ("video", "path", "url"):
+            if k in obj:
+                found = _extract_first_gradio_file(obj[k])
+                if found is not None:
+                    return found
+        for val in obj.values():
+            found = _extract_first_gradio_file(val)
+            if found is not None:
+                return found
+    return None
+
+
+def _build_higgsfield_motion_prompt(
+    prompt: str,
+    *,
+    camera_motion: str = "otomatik",
+    motion_intensity: str = "medium",
+    lighting: str = "auto",
+    lens: str = "auto",
+    style_preset: str = "cinematic_realism",
+    playback_speed: float = 1.0,
+    pace_mode: str = "constant",
+    is_continuation: bool = False,
+) -> str:
+    """Türkçe/İngilizce sahne eylemini Higgsfield kamera/ışık/lens/sabit-tempo direktifleriyle zenginleştirir."""
+    temiz = (prompt or "").strip()
+    low = temiz.lower()
+    tr_hints = [en for tr, en in _TR_ACTION_HINTS if tr in low][:3]
+    vis_mod, mot_mod = "", ""
+    sp = _normalize_speed(playback_speed)
+    pm = str(pace_mode or "constant").strip().lower()
+    try:
+        from channels_manager import compose_director_modifiers
+        vis_mod, mot_mod = compose_director_modifiers(
+            camera_motion=camera_motion,
+            motion_intensity=motion_intensity,
+            lighting=lighting,
+            lens=lens,
+            style_preset=style_preset,
+            playback_speed=sp,
+            pace_mode=pm,
+        )
+    except Exception:
+        pass
+    parts: List[str] = []
+    if temiz:
+        parts.append(temiz)
+    if tr_hints:
+        parts.append(", ".join(tr_hints))
+    if is_continuation:
+        parts.append("seamless continuous motion maintaining exact previous walking cadence and speed without pausing or resetting")
+    if pm != "eased":
+        parts.append("constant linear subject pace from first to last frame, zero speed oscillation between cuts")
+    if mot_mod:
+        parts.append(mot_mod)
+    if vis_mod:
+        parts.append(vis_mod)
+    parts.append("coherent identity and lighting, high cinematic fidelity")
+    return ", ".join(p for p in parts if p)[:520]
+
+
+def _wan22_lightning_i2v_segment(
+    *,
+    client: Any,
+    handle_file_fn: Any,
+    image_path: Path,
+    end_image_path: Optional[Path],
+    prompt: str,
+    negative_prompt: str,
+    duration_sec: float,
+    seed: int,
+    steps: float = 4.0,
+) -> Path:
+    """Saravutw/WAN2.2_I2V_LIGHTNING_4-8step_custom ZeroGPU ile gerçek 4-adımlı I2V/FLF2V klibi üretir."""
+    dur = max(0.5, min(10.0, float(duration_sec)))
+    res = client.predict(
+        input_image=handle_file_fn(str(image_path)),
+        last_image=handle_file_fn(str(end_image_path)) if (end_image_path and end_image_path.is_file()) else None,
+        prompt=prompt[:500] or "smooth cinematic motion",
+        steps=float(steps),
+        negative_prompt=negative_prompt or "static frozen frame, blurry, worst quality, deformed anatomy, watermark",
+        duration_seconds=dur,
+        guidance_scale=1.0,
+        guidance_scale_2=1.0,
+        seed=int(seed),
+        randomize_seed=False,
+        quality=5,
+        scheduler="UniPCMultistep",
+        flow_shift=3.0,
+        frame_multiplier=16,
+        safe_mode=False,
+        video_component=True,
+        api_name="/generate_video",
+    )
+    gp = _extract_first_gradio_file(res)
+    if gp is None or not gp.is_file() or gp.stat().st_size < 4096:
+        raise RuntimeError(f"Wan 2.2 Lightning video döndürmedi: {str(res)[:160]}")
+    return gp
+
+
+def _ltx_distilled_i2v_segment(
+    *,
+    client: Any,
+    handle_file_fn: Any,
+    image_path: Path,
+    prompt: str,
+    negative_prompt: str,
+    duration_sec: float,
+    lw: int,
+    lh: int,
+    seed: int,
+) -> Path:
+    """Lightricks/ltx-video-distilled ZeroGPU yedek I2V segmenti üretir."""
+    res = client.predict(
+        prompt=prompt[:450],
+        negative_prompt=negative_prompt or "static frozen frame, worst quality, inconsistent motion, blurry, distorted faces",
+        input_image_filepath=handle_file_fn(str(image_path)),
+        input_video_filepath=None,
+        height_ui=lh,
+        width_ui=lw,
+        mode="image-to-video",
+        duration_ui=max(2.0, min(5.0, float(duration_sec))),
+        ui_frames_to_use=9,
+        seed_ui=int(seed),
+        randomize_seed=False,
+        ui_guidance_scale=1,
+        improve_texture_flag=True,
+        api_name="/image_to_video",
+    )
+    gp = _extract_first_gradio_file(res)
+    if gp is None or not gp.is_file() or gp.stat().st_size < 4096:
+        raise RuntimeError("LTX-Video çıktı videosu üretemedi.")
+    return gp
+
+
+def _measure_video_motion_score(mp4_path: Path) -> Optional[float]:
+    """Kareler arası ortalama piksel farkı (/255) — gerçek hareketi doğrular."""
+    if not mp4_path or not mp4_path.is_file():
+        return None
+    try:
+        import cv2
+        import numpy as np
+        cap = cv2.VideoCapture(str(mp4_path))
+        if not cap.isOpened():
+            return None
+        try:
+            prev = None
+            diffs: List[float] = []
+            idx = 0
+            while len(diffs) < 24:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                if idx % 2 == 0:
+                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                    if prev is not None and gray.shape == prev.shape:
+                        diffs.append(float(np.mean(cv2.absdiff(gray, prev))))
+                    prev = gray
+                idx += 1
+            return round(sum(diffs) / len(diffs), 2) if diffs else None
+        finally:
+            cap.release()
+    except Exception:
+        return None
+
+
+def _plan_i2v_beats(
+    *,
+    prompt: str,
+    duration_sec: float,
+    camera_motion: str,
+    src: Path,
+    end_image_path: Optional[Path],
+    scene_beats: Optional[List[Dict[str, Any]]],
+    max_seg_dur: float,
+    playback_speed: float = 1.0,
+    constant_pace: bool = True,
+) -> List[Dict[str, Any]]:
+    """Tek sahne (60 sn'ye kadar tam) veya çoklu ara sahne (12 sahneye kadar) planını segment listesine böler."""
+    sp = _normalize_speed(playback_speed)
+    seam_trim = 0.20 if constant_pace else 0.0
+
+    if scene_beats:
+        plan: List[Dict[str, Any]] = []
+        valid_beats = [b for b in scene_beats[:12] if isinstance(b, dict)]
+        multi_beat = len(valid_beats) > 1
+        for idx, raw_b in enumerate(valid_beats):
+            hedef_b_dur = max(2.0, min(60.0, float(raw_b.get("duration_sec") or 4.0)))
+            edge_comp = seam_trim if multi_beat else 0.0
+            ham_gerekli = max(2.0, hedef_b_dur * sp + edge_comp)
+            b_img = Path(raw_b["image_path"]) if raw_b.get("image_path") else (src if idx == 0 else None)
+            b_end = Path(raw_b["end_image_path"]) if raw_b.get("end_image_path") else None
+            b_prompt = str(raw_b.get("prompt") or prompt).strip()
+            b_cam = str(raw_b.get("camera_motion") or camera_motion)
+            # Uzun bir ara sahne (> max_seg_dur) kendi içinde de kesintisiz alt segmentlere bölünür
+            kalan_b = ham_gerekli
+            sub_idx = 0
+            while kalan_b >= 0.8 and len(plan) < 12:
+                extra_seam = seam_trim if kalan_b > max_seg_dur else 0.0
+                parca = min(max_seg_dur, max(2.0, kalan_b + extra_seam))
+                eff_parca = max(0.8, parca - (seam_trim if (multi_beat or kalan_b > max_seg_dur) else 0.0))
+                plan.append({
+                    "prompt": b_prompt,
+                    "camera_motion": b_cam,
+                    "duration_sec": round(parca, 2),
+                    "target_output_sec": round(min(hedef_b_dur, eff_parca / sp), 2),
+                    "image_path": (b_img if (b_img and b_img.is_file()) else None) if sub_idx == 0 else None,
+                    "end_image_path": None,
+                    "is_continuation": (len(plan) > 0 and (sub_idx > 0 or b_img is None)),
+                })
+                kalan_b -= max(1.0, parca - extra_seam)
+                sub_idx += 1
+            if plan and b_end and b_end.is_file():
+                plan[-1]["end_image_path"] = b_end
+        if plan:
+            if end_image_path and end_image_path.is_file() and plan[-1]["end_image_path"] is None:
+                plan[-1]["end_image_path"] = end_image_path
+            return plan
+
+    target_dur = max(2.0, min(60.0, float(duration_sec or 5.0)))
+    raw_needed = max(2.0, target_dur * sp)
+    if raw_needed <= max_seg_dur:
+        seg = {
+            "prompt": prompt,
+            "camera_motion": camera_motion,
+            "duration_sec": round(raw_needed, 2),
+            "target_output_sec": round(target_dur, 2),
+            "image_path": src,
+            "end_image_path": end_image_path if (end_image_path and end_image_path.is_file()) else None,
+            "is_continuation": False,
+        }
+        return [seg]
+
+    eff_yield = max(2.0, max_seg_dur - seam_trim)
+    n_needed = max(2, min(12, int(math.ceil(raw_needed / eff_yield))))
+    # Her segmente eşit ham süre dağıt (tüm sahneler aynı akış ritminde kalsın)
+    per_raw = max(2.0, min(max_seg_dur, (raw_needed + seam_trim * (n_needed - 1)) / n_needed))
+    plan = []
+    for i in range(n_needed):
+        plan.append({
+            "prompt": prompt,
+            "camera_motion": camera_motion,
+            "duration_sec": round(per_raw, 2),
+            "target_output_sec": round(target_dur / n_needed, 2),
+            "image_path": src if i == 0 else None,
+            "end_image_path": None,
+            "is_continuation": i > 0,
+        })
+    if plan and end_image_path and end_image_path.is_file():
+        plan[-1]["end_image_path"] = end_image_path
+    return plan
+
+
 def cloud_real_i2v_animate(
     image_path: Path,
     hedef_mp4: Path,
@@ -622,159 +1013,252 @@ def cloud_real_i2v_animate(
     audio_path: Optional[Path] = None,
     ass_path: Optional[Path] = None,
     seed: int = 42,
+    *,
+    end_image_path: Optional[Path] = None,
+    camera_motion: str = "otomatik",
+    motion_intensity: str = "medium",
+    lighting: str = "auto",
+    lens: str = "auto",
+    style_preset: str = "cinematic_realism",
+    negative_prompt: str = "",
+    i2v_model: str = "wan2.2-i2v-14b-lightning",
+    scene_beats: Optional[List[Dict[str, Any]]] = None,
+    playback_speed: float = 1.0,
+    pace_mode: str = "constant",
 ) -> Dict[str, Any]:
-    """Onaylı bir görseldeki karakterleri & sahneyi gerçek I2V difüzyonuyla canlandırır (LTX-Video ZeroGPU).
+    """Onaylı görselleri gerçek AI video difüzyonuyla canlandırır (Wan 2.2 I2V-14B Lightning [BULUT] → LTX-Video yedek).
 
-    5 saniyeden uzun isteklerde (ör. 8 sn, 10 sn, 15 sn) son-kare zincirleme (last-frame continuation)
-    ile çoklu LTX segmenti üretip tek sürekli MP4'te birleştirir.
+    Desteklenen Higgsfield yetenekleri:
+      * 9:16 / 16:9 / 1:1 / 4:5 / 21:9 en-boy oranı çerçeveleme
+      * 14 kamera hareketi + hareket şiddeti + ışık + lens direktifleri
+      * İlk → Son kare geçişi (`end_image_path` → Wan 2.2 `last_image`)
+      * Çoklu ara sahne / sahne değişimi (`scene_beats`) ve son-kare zincirleme (30 sn'ye kadar)
     """
     src = Path(image_path)
     out = Path(hedef_mp4)
     if not src.is_file():
         return {"ok": False, "error": "Kaynak görsel bulunamadı."}
     if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("HF_TOKEN"):
-        return {"ok": False, "error": "Pytest ortamında HF_TOKEN olmadan LTX ZeroGPU atlandı."}
+        return {"ok": False, "error": "Pytest ortamında HF_TOKEN olmadan ZeroGPU I2V atlandı."}
 
     try:
         from gradio_client import Client, handle_file
         import ai_video_montaj as _avm
     except Exception as e:
-        return {"ok": False, "error": f"LTX istemci yüklenemedi: {type(e).__name__}"}
+        return {"ok": False, "error": f"Gradio I2V istemcisi yüklenemedi: {type(e).__name__}"}
 
     tok = _avm._hf_token()
     if not tok:
-        return {"ok": False, "error": "Bulut gerçek karakter canlandırma (LTX-Video ZeroGPU) için HF_TOKEN gerekli."}
+        return {"ok": False, "error": "Bulut gerçek AI video üretimi için HF_TOKEN gerekli."}
 
+    w, h = _cozunurluk(aspect_ratio)
     oran = (aspect_ratio or "16:9").replace(" ", "")
     if oran == "9:16":
         lw, lh = 448, 768
     elif oran == "1:1":
         lw, lh = 576, 576
+    elif oran == "4:5":
+        lw, lh = 512, 640
+    elif oran == "21:9":
+        lw, lh = 768, 320
     else:
         lw, lh = 768, 448
 
-    temiz_p = (prompt or "").strip()
-    anim_prompt = (
-        "The subject, hands, water, hair, fabric, and natural elements inside the image come alive with smooth, "
-        f"expressive continuous motion while keeping the exact same character identity: {temiz_p}"
-        if temiz_p
-        else "The characters and natural elements in the scene move smoothly and realistically with gentle natural motion."
-    )
-    target_dur = max(2.0, min(15.0, float(duration_sec or 5.0)))
-    segment_durs: List[float] = []
-    kalan = target_dur
-    while kalan > 0.4 and len(segment_durs) < 3:
-        parca = min(5.0, max(2.0, kalan))
-        segment_durs.append(round(parca, 2))
-        kalan -= parca
+    prefer_ltx = "ltx" in (i2v_model or "").lower()
+    motor_sirasi = [("ltx", LTX_DISTILLED_SPACE, 5.0), ("wan22", WAN22_LIGHTNING_SPACE, 8.0)] if prefer_ltx else [
+        ("wan22", WAN22_LIGHTNING_SPACE, 8.0),
+        ("ltx", LTX_DISTILLED_SPACE, 5.0),
+    ]
 
-    work_dir = Path(tempfile.mkdtemp(prefix="ltx_chain_"))
+    sp = _normalize_speed(playback_speed)
+    pm = str(pace_mode or "constant").strip().lower()
+    const_pace = pm != "eased"
+    eff_neg = (negative_prompt or "").strip()
+    if const_pace:
+        pace_neg = "speed ramping, erratic tempo, fluctuating walking speed, sudden slow-down, sudden speed-up, pausing at transition"
+        eff_neg = f"{eff_neg}, {pace_neg}" if eff_neg else pace_neg
+
+    work_dir = Path(tempfile.mkdtemp(prefix="i2v_real_"))
     gradio_tmp_paths: List[Path] = []
-    segment_mp4s: List[Path] = []
-    chain_warning = ""
+    hatalar: List[str] = []
     try:
-        client = Client("Lightricks/ltx-video-distilled", token=tok, verbose=False)
-        aktif_gorsel = src
-        for seg_idx, seg_dur in enumerate(segment_durs):
+        for engine_key, space_id, max_seg in motor_sirasi:
+            beats = _plan_i2v_beats(
+                prompt=prompt,
+                duration_sec=duration_sec,
+                camera_motion=camera_motion,
+                src=src,
+                end_image_path=end_image_path,
+                scene_beats=scene_beats,
+                max_seg_dur=max_seg,
+                playback_speed=sp,
+                constant_pace=const_pace,
+            )
+            segment_mp4s: List[Path] = []
+            chain_warning = ""
             try:
-                res = client.predict(
-                    prompt=anim_prompt[:450],
-                    negative_prompt="static frozen frame, worst quality, inconsistent motion, blurry, jittery, distorted faces, extra limbs",
-                    input_image_filepath=handle_file(str(aktif_gorsel)),
-                    input_video_filepath=None,
-                    height_ui=lh,
-                    width_ui=lw,
-                    mode="image-to-video",
-                    duration_ui=seg_dur,
-                    ui_frames_to_use=9,
-                    seed_ui=int(seed or 42) + seg_idx,
-                    randomize_seed=False,
-                    ui_guidance_scale=1,
-                    improve_texture_flag=True,
-                    api_name="/image_to_video",
-                )
-            except Exception as seg_err:
-                if segment_mp4s:
-                    chain_warning = f"ZeroGPU kotası nedeniyle {len(segment_mp4s)}/{len(segment_durs)} segment üretildi ({type(seg_err).__name__})."
-                    logger.info("[HyperFrames] LTX zincirleme kısmi tamamlandı: %s", chain_warning)
-                    break
-                raise
-            vid_item = res[0] if isinstance(res, (list, tuple)) and res else res
-            raw_vid = vid_item.get("video") if isinstance(vid_item, dict) else vid_item
-            if not raw_vid or not Path(str(raw_vid)).is_file():
-                if segment_mp4s:
-                    chain_warning = f"ZeroGPU {seg_idx + 1}. segmentte video döndürmedi."
-                    break
-                return {"ok": False, "error": "LTX-Video çıktı videosu üretemedi."}
-            gp = Path(str(raw_vid))
-            gradio_tmp_paths.append(gp)
-            yerel_seg = work_dir / f"seg_{seg_idx}.mp4"
-            shutil.copy2(gp, yerel_seg)
-            segment_mp4s.append(yerel_seg)
-            if seg_idx + 1 < len(segment_durs):
-                son_kare = _extract_last_frame(yerel_seg, work_dir / f"last_{seg_idx}.png")
-                if son_kare is None:
-                    chain_warning = "Son kare çıkarılamadı; tek segmentle devam edildi."
-                    break
-                aktif_gorsel = son_kare
+                client = Client(space_id, token=tok, verbose=False)
+                aktif_gorsel = _prepare_aspect_image(src, work_dir / f"{engine_key}_start.png", w, h)
+                for seg_idx, beat in enumerate(beats):
+                    if beat.get("image_path") is not None and seg_idx > 0:
+                        aktif_gorsel = _prepare_aspect_image(
+                            beat["image_path"], work_dir / f"{engine_key}_beat_{seg_idx}.png", w, h
+                        )
+                    end_framed: Optional[Path] = None
+                    if beat.get("end_image_path") is not None:
+                        end_framed = _prepare_aspect_image(
+                            beat["end_image_path"], work_dir / f"{engine_key}_end_{seg_idx}.png", w, h
+                        )
+                    beat_prompt = _build_higgsfield_motion_prompt(
+                        beat["prompt"],
+                        camera_motion=beat["camera_motion"],
+                        motion_intensity=motion_intensity,
+                        lighting=lighting,
+                        lens=lens,
+                        style_preset=style_preset,
+                        playback_speed=sp,
+                        pace_mode=pm,
+                        is_continuation=bool(beat.get("is_continuation")),
+                    )
+                    try:
+                        if engine_key == "wan22":
+                            gp = _wan22_lightning_i2v_segment(
+                                client=client,
+                                handle_file_fn=handle_file,
+                                image_path=aktif_gorsel,
+                                end_image_path=end_framed,
+                                prompt=beat_prompt,
+                                negative_prompt=eff_neg,
+                                duration_sec=beat["duration_sec"],
+                                seed=int(seed or 42) + seg_idx,
+                            )
+                        else:
+                            gp = _ltx_distilled_i2v_segment(
+                                client=client,
+                                handle_file_fn=handle_file,
+                                image_path=aktif_gorsel,
+                                prompt=beat_prompt,
+                                negative_prompt=eff_neg,
+                                duration_sec=beat["duration_sec"],
+                                lw=lw,
+                                lh=lh,
+                                seed=int(seed or 42) + seg_idx,
+                            )
+                    except Exception as seg_err:
+                        if segment_mp4s:
+                            chain_warning = (
+                                f"ZeroGPU kotası nedeniyle hedef {float(duration_sec):.0f} sn yerine "
+                                f"{len(segment_mp4s)}/{len(beats)} sahne üretilebildi ({type(seg_err).__name__})."
+                            )
+                            break
+                        raise
+                    gradio_tmp_paths.append(gp)
+                    yerel_seg = work_dir / f"{engine_key}_seg_{seg_idx}.mp4"
+                    shutil.copy2(gp, yerel_seg)
+                    segment_mp4s.append(yerel_seg)
+                    if seg_idx + 1 < len(beats) and beats[seg_idx + 1].get("image_path") is None:
+                        son_kare = _extract_last_frame(
+                            yerel_seg,
+                            work_dir / f"{engine_key}_last_{seg_idx}.png",
+                            offset_from_end=0.20 if const_pace else 0.08,
+                        )
+                        if son_kare is None:
+                            chain_warning = "Son kare çıkarılamadı; mevcut segmentlerle tamamlandı."
+                            break
+                        aktif_gorsel = son_kare
+            except Exception as eng_err:
+                hatalar.append(f"{engine_key}: {type(eng_err).__name__}: {str(eng_err)[:120]}")
+                logger.info("[HyperFrames] %s I2V başarısız: %s", engine_key, str(eng_err)[:160])
+                continue
 
-        merged_raw = work_dir / "ltx_merged.mp4"
-        if not _concat_mp4_segments(segment_mp4s, merged_raw, target_duration=target_dur if not chain_warning else None):
-            shutil.copy2(segment_mp4s[0], merged_raw)
+            if not segment_mp4s:
+                continue
 
-        out.parent.mkdir(parents=True, exist_ok=True)
-        gecici = out.with_name(f".{out.stem}.{time.time_ns()}.ltx.mp4")
-        ff = _ffmpeg_bin()
-        try:
-            from video_render import video_kalite_denetle as _vkd
-            pre_dur = float((_vkd(merged_raw) or {}).get("sure_sn") or sum(segment_durs[:len(segment_mp4s)]))
-        except Exception:
-            pre_dur = sum(segment_durs[:len(segment_mp4s)])
-        hedef_mux_dur = min(target_dur, pre_dur) if chain_warning else pre_dur
-        has_audio = bool(audio_path and Path(audio_path).is_file() and Path(audio_path).stat().st_size > 500)
-        cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", str(merged_raw)]
-        if has_audio:
-            cmd += ["-i", str(audio_path)]
-        vf_parts: List[str] = ["format=yuv420p"]
-        if ass_path and Path(ass_path).is_file():
-            kacis = str(Path(ass_path)).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
-            vf_parts.append(f"subtitles=filename='{kacis}'")
-        cmd += ["-vf", ",".join(vf_parts), "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "22", "-pix_fmt", "yuv420p"]
-        if has_audio:
-            cmd += ["-map", "0:v:0", "-map", "1:a:0", "-af", f"apad=whole_dur={hedef_mux_dur:.3f}", "-c:a", "aac", "-b:a", "128k", "-t", f"{hedef_mux_dur:.3f}"]
-        cmd += ["-movflags", "+faststart", str(gecici)]
+            total_planned = sum(
+                float(b.get("target_output_sec") or (float(b["duration_sec"]) / sp))
+                for b in beats[:len(segment_mp4s)]
+            )
+            merged_raw = work_dir / f"{engine_key}_merged.mp4"
+            if not _concat_mp4_segments(
+                segment_mp4s,
+                merged_raw,
+                target_duration=None if chain_warning else total_planned,
+                playback_speed=sp,
+                constant_pace=const_pace,
+                target_fps=24,
+            ):
+                shutil.copy2(segment_mp4s[0], merged_raw)
 
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-        if r.returncode != 0 and len(vf_parts) > 1:
-            cmd_no_sub = [x if not x.startswith("format=yuv420p,") else "format=yuv420p" for x in cmd]
-            r = subprocess.run(cmd_no_sub, capture_output=True, text=True, timeout=180)
-        if r.returncode != 0 or not gecici.is_file():
-            gecici.unlink(missing_ok=True)
-            shutil.copy2(merged_raw, gecici)
-        os.replace(gecici, out)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            gecici = out.with_name(f".{out.stem}.{time.time_ns()}.i2v.mp4")
+            ff = _ffmpeg_bin()
+            try:
+                from video_render import video_kalite_denetle as _vkd
+                pre_dur = float((_vkd(merged_raw) or {}).get("sure_sn") or total_planned)
+            except Exception:
+                pre_dur = total_planned
+            hedef_mux_dur = min(total_planned, pre_dur) if chain_warning else pre_dur
+            has_audio = bool(audio_path and Path(audio_path).is_file() and Path(audio_path).stat().st_size > 500)
+            cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", str(merged_raw)]
+            if has_audio:
+                cmd += ["-i", str(audio_path)]
+            else:
+                cmd += ["-f", "lavfi", "-t", f"{max(1.0, hedef_mux_dur):.3f}", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
+            vf_parts: List[str] = [
+                f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,format=yuv420p"
+            ]
+            if ass_path and Path(ass_path).is_file():
+                kacis = str(Path(ass_path)).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+                vf_parts.append(f"subtitles=filename='{kacis}'")
+            cmd += [
+                "-vf", ",".join(vf_parts),
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "libx264", "-preset", "veryfast", "-threads", "1", "-crf", "21", "-pix_fmt", "yuv420p",
+            ]
+            if has_audio:
+                cmd += ["-af", f"apad=whole_dur={hedef_mux_dur:.3f}"]
+            cmd += ["-c:a", "aac", "-b:a", "128k", "-t", f"{max(1.0, hedef_mux_dur):.3f}", "-movflags", "+faststart", str(gecici)]
 
-        try:
-            from video_render import video_kalite_denetle
-            kalite = video_kalite_denetle(out, beklenen_oran=aspect_ratio)
-        except Exception:
-            kalite = {"gecerli": True, "uygun": True, "genislik": lw, "yukseklik": lh}
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            if r.returncode != 0 and len(vf_parts) > 1:
+                cmd_no_sub = [x if not x.startswith("scale=") else vf_parts[0] for x in cmd]
+                r = subprocess.run(cmd_no_sub, capture_output=True, text=True, timeout=180)
+            if r.returncode != 0 or not gecici.is_file():
+                gecici.unlink(missing_ok=True)
+                shutil.copy2(merged_raw, gecici)
+            os.replace(gecici, out)
+
+            try:
+                from video_render import video_kalite_denetle
+                kalite = video_kalite_denetle(out, beklenen_oran=aspect_ratio)
+            except Exception:
+                kalite = {"gecerli": True, "uygun": True, "genislik": w, "yukseklik": h}
+
+            mscore = _measure_video_motion_score(out)
+            kaynak_ad = (
+                "wan2.2-i2v-14b-lightning [BULUT]" if engine_key == "wan22" else "ltx-video-distilled-i2v [BULUT]"
+            )
+            return {
+                "ok": bool(kalite.get("gecerli", True)) and out.is_file() and out.stat().st_size > 10000,
+                "path": out,
+                "file_size_bytes": out.stat().st_size,
+                "resolution": f"{kalite.get('genislik') or w}x{kalite.get('yukseklik') or h}",
+                "duration_sec": round(float(kalite.get("sure_sn") or hedef_mux_dur), 2),
+                "playback_speed": sp,
+                "pace_mode": pm,
+                "segments": len(segment_mp4s),
+                "motion_score": mscore,
+                "duration_warning": chain_warning or None,
+                "kalite": kalite,
+                "simulasyon": False,
+                "video_difuzyonu": True,
+                "kaynak": kaynak_ad,
+            }
 
         return {
-            "ok": bool(kalite.get("gecerli", True)) and out.is_file() and out.stat().st_size > 10000,
-            "path": out,
-            "file_size_bytes": out.stat().st_size,
-            "resolution": f"{kalite.get('genislik') or lw}x{kalite.get('yukseklik') or lh}",
-            "duration_sec": round(float(kalite.get("sure_sn") or hedef_mux_dur), 2),
-            "segments": len(segment_mp4s),
-            "duration_warning": chain_warning or None,
-            "kalite": kalite,
-            "simulasyon": False,
-            "video_difuzyonu": True,
-            "kaynak": "ltx-video-distilled-i2v",
+            "ok": False,
+            "error": "Bulut gerçek I2V motorları (Wan 2.2 Lightning / LTX-Video) yanıt vermedi → " + " | ".join(hatalar),
         }
-    except Exception as e:
-        logger.info("[HyperFrames] LTX-Video I2V başarısız: %s", str(e)[:160])
-        return {"ok": False, "error": f"LTX-Video ZeroGPU I2V hatası: {type(e).__name__}: {str(e)[:140]}"}
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
         for gp in gradio_tmp_paths:
@@ -844,6 +1328,8 @@ def hyperframes_studio_render(
     seed: int = 42,
     character_lock: str = "",
     reference_image_path: Optional[Path] = None,
+    playback_speed: float = 1.0,
+    pace_mode: str = "constant",
 ) -> Dict[str, Any]:
     """Çok sahneli HyperFrames + Link #296 sinematik montaj motoru (tam süre & karakter tutarlılığı)."""
     import ai_video_montaj as _avm
@@ -921,7 +1407,10 @@ def hyperframes_studio_render(
                 if otomatik_hareket
                 else kullanici_hareketi
             )
-            if _avm._sahne_video(png, mp4_part, w, h, sahne_suresi, hareket=hareket):
+            if _avm._sahne_video(
+                png, mp4_part, w, h, sahne_suresi, hareket=hareket,
+                playback_speed=playback_speed, pace_mode=pace_mode,
+            ):
                 parcalar.append(mp4_part)
 
         if not parcalar:

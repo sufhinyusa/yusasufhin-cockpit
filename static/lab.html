@@ -257,7 +257,7 @@
                 placeholder="Tek cümleyle sahneni veya film fikrini yaz..."></textarea>
             </div>
 
-            <!-- 2. Karakter Kilidi & Referans Görsel (Tek Kompakt Satır) -->
+            <!-- 2. Karakter Kilidi & Başlangıç / Bitiş Kareleri (Higgsfield R2V & FLF2V) -->
             <div class="vstudio-lock-row">
               <div class="vstudio-lock-input-wrap">
                 <span class="vstudio-lock-ico" aria-hidden="true">🔒</span>
@@ -265,51 +265,78 @@
                   placeholder="Karakter kilidi (opsiyonel): ör. gümüş zırhlı, kızıl pelerinli genç şövalye" />
               </div>
               <label for="studioVideoImageInput" class="site-btn site-btn-ghost vstudio-ref-btn"
-                title="Referans görsel yükle (I2V / karakter kilidi)">
-                📎 Referans
+                title="Başlangıç karesi / Referans görsel yükle (I2V / Karakter Kilidi)">
+                📎 İlk Kare
               </label>
               <input id="studioVideoImageInput" type="file" accept="image/png,image/jpeg,image/webp"
                 class="site-hidden" />
+              <label for="studioEndImageInput" class="site-btn site-btn-ghost vstudio-ref-btn"
+                title="Bitiş karesi yükle (Higgsfield İlk → Son Kare AI geçişi / FLF2V)">
+                🏁 Son Kare
+              </label>
+              <input id="studioEndImageInput" type="file" accept="image/png,image/jpeg,image/webp"
+                class="site-hidden" />
             </div>
 
-            <div id="studioVideoUploadedWrap" hidden class="vstudio-ref-preview">
-              <img id="studioVideoUploadedImg" alt="Yüklenen referans görsel" />
-              <span style="font-size:0.78rem; color:var(--site-text-dim); flex:1;">Referans görsel kilitli</span>
-              <button type="button" id="studioVideoClearImgBtn" class="site-chip-btn">✖ Kaldır</button>
+            <div class="vstudio-ref-previews-row">
+              <div id="studioVideoUploadedWrap" hidden class="vstudio-ref-preview">
+                <img id="studioVideoUploadedImg" alt="Yüklenen başlangıç karesi" />
+                <span style="font-size:0.76rem; color:var(--site-text-dim); flex:1;">Başlangıç karesi kilitli</span>
+                <button type="button" id="studioVideoClearImgBtn" class="site-chip-btn">✖</button>
+              </div>
+              <div id="studioEndUploadedWrap" hidden class="vstudio-ref-preview">
+                <img id="studioEndUploadedImg" alt="Yüklenen bitiş karesi" />
+                <span style="font-size:0.76rem; color:var(--site-text-dim); flex:1;">Bitiş karesi (FLF2V)</span>
+                <button type="button" id="studioEndClearImgBtn" class="site-chip-btn">✖</button>
+              </div>
             </div>
 
-            <!-- 3. Temel 4 Ayar (Oran · Süre · Stil · Ses) -->
+            <!-- 2b. Görsel En-Boy Oranı (Aspect Ratio Pills) -->
+            <div class="vstudio-ratio-bar">
+              <span class="vstudio-mini-label">📐 Boyut:</span>
+              <div class="vstudio-ratio-pills" id="vstudioRatioPills" role="group" aria-label="Video en-boy oranı">
+                <button type="button" class="vstudio-ratio-pill active" data-ratio="16:9" onclick="selectStudioAspect('16:9')">16:9 Yatay</button>
+                <button type="button" class="vstudio-ratio-pill" data-ratio="9:16" onclick="selectStudioAspect('9:16')">9:16 Dikey</button>
+                <button type="button" class="vstudio-ratio-pill" data-ratio="1:1" onclick="selectStudioAspect('1:1')">1:1 Kare</button>
+                <button type="button" class="vstudio-ratio-pill" data-ratio="4:5" onclick="selectStudioAspect('4:5')">4:5 IG</button>
+                <button type="button" class="vstudio-ratio-pill" data-ratio="21:9" onclick="selectStudioAspect('21:9')">21:9 Sinema</button>
+              </div>
+              <select id="videoAspectSelect" class="site-hidden" aria-label="Oran">
+                <option value="16:9" selected>16:9 Yatay</option>
+                <option value="9:16">9:16 Dikey</option>
+                <option value="1:1">1:1 Kare</option>
+                <option value="4:5">4:5 Portre</option>
+                <option value="21:9">21:9 Sinemaskop</option>
+              </select>
+            </div>
+
+            <!-- 3. Temel 4 Ayar (Süre · Tarz/Stil · Video AI Modeli · Ses) -->
             <div class="vstudio-core-controls">
               <div class="site-field">
-                <label for="videoAspectSelect">Oran</label>
-                <select id="videoAspectSelect" class="site-select">
-                  <option value="16:9" selected>16:9 Yatay</option>
-                  <option value="9:16">9:16 Dikey</option>
-                  <option value="1:1">1:1 Kare</option>
-                </select>
-              </div>
-              <div class="site-field">
-                <label for="videoDurationSelect">Süre</label>
+                <label for="videoDurationSelect">⏱️ Süre</label>
                 <select id="videoDurationSelect" class="site-select">
+                  <option value="3">3 sn</option>
+                  <option value="4">4 sn</option>
                   <option value="5" selected>5 sn</option>
+                  <option value="6">6 sn</option>
                   <option value="8">8 sn</option>
                   <option value="10">10 sn</option>
-                  <option value="15">15 sn</option>
-                  <option value="20">20 sn</option>
-                  <option value="30">30 sn</option>
+                  <option value="15">15 sn (Zincir)</option>
+                  <option value="20">20 sn (Zincir)</option>
+                  <option value="30">30 sn (Zincir)</option>
                   <option value="45">45 sn</option>
                   <option value="60">60 sn (1 dk)</option>
-                  <option value="90">90 sn (1.5 dk)</option>
-                  <option value="120">120 sn (2 dk)</option>
-                  <option value="180">180 sn (3 dk)</option>
                 </select>
               </div>
               <div class="site-field">
-                <label for="videoStyleSelect">Stil</label>
+                <label for="videoStyleSelect">🎨 Tarz / Stil</label>
                 <select id="videoStyleSelect" class="site-select">
                   <option value="cinematic_realism" selected>🎬 Sinematik</option>
-                  <option value="pixar_3d_animation">🧸 3D Animasyon</option>
-                  <option value="anime_2d">⛩️ Anime</option>
+                  <option value="pixar_3d_animation">🧸 3D Pixar</option>
+                  <option value="anime_2d">⛩️ Anime 2D</option>
+                  <option value="cyberpunk_neon">🌆 Cyberpunk Neon</option>
+                  <option value="film_noir">🖤 Film Noir</option>
+                  <option value="analog_35mm">🎞️ Analog 35mm</option>
                   <option value="astrology_mystic">🔮 Kozmik</option>
                   <option value="tech_futuristic">🤖 Fütüristik</option>
                   <option value="history_documentary">🏛️ Belgesel</option>
@@ -317,29 +344,147 @@
                 </select>
               </div>
               <div class="site-field">
-                <label for="videoVoiceSelect">Ses</label>
+                <label for="videoI2vModelSelect">🤖 Video Modeli</label>
+                <select id="videoI2vModelSelect" class="site-select">
+                  <option value="wan2.2-i2v-14b-lightning" selected>⚡ Wan 2.2 14B [BULUT]</option>
+                  <option value="ltx-2.5-mlx">🍎 LTX-2.5 MLX [YEREL]</option>
+                  <option value="wan2.1-vace-1.3b">🎭 Wan VACE 1.3B [GPU]</option>
+                  <option value="wan2.2-ti2v-5b">Wan 2.2 TI2V 5B [YEREL]</option>
+                  <option value="ltx-video">LTX-Video [BULUT]</option>
+                  <option value="wan2.1-i2v-14b">Wan 2.1 14B NF4 [GPU]</option>
+                  <option value="cogvideox-5b-i2v">CogVideoX 5B [GPU]</option>
+                  <option value="svd-xt">SVD-XT [GPU]</option>
+                  <option value="wan2.1-t2v-1.3b">Wan 2.1 T2V [GPU]</option>
+                </select>
+              </div>
+              <div class="site-field">
+                <label for="videoVoiceSelect">🎙️ Ses</label>
                 <select id="videoVoiceSelect" class="site-select">
-                  <option value="Aoede" selected>Aoede (TR)</option>
+                  <option value="none" selected>Sessiz</option>
+                  <option value="Aoede">Aoede (TR)</option>
                   <option value="Puck">Puck (TR)</option>
                   <option value="Charon">Charon (TR)</option>
                   <option value="Kore">Kore (TR)</option>
                   <option value="Fenrir">Fenrir (TR)</option>
-                  <option value="none">Sessiz</option>
                 </select>
               </div>
             </div>
 
-            <!-- 4. Aksiyon Çubuğu (Hızlı Video Modu) -->
+            <!-- 3b. Higgsfield Yönetmen Masası (Kamera Şeridi + Hareket Şiddeti · Işık · Lens) -->
+            <div class="vstudio-higgs-deck">
+              <div class="vstudio-label-row" style="margin-bottom:6px;">
+                <span class="vstudio-mini-label">🎥 Higgsfield Kamera Hareketi</span>
+                <span class="vstudio-mini-hint" id="vstudioCameraActiveLabel">Otomatik</span>
+              </div>
+              <div class="vstudio-camera-strip" id="vstudioCameraStrip" role="group" aria-label="Kamera hareketi önayarları">
+                <button type="button" class="vstudio-cam-chip active" data-cam="otomatik" onclick="selectStudioCamera('otomatik')">✨ Otomatik</button>
+                <button type="button" class="vstudio-cam-chip" data-cam="push_in" onclick="selectStudioCamera('push_in')">🔍 Push-In</button>
+                <button type="button" class="vstudio-cam-chip" data-cam="pull_out" onclick="selectStudioCamera('pull_out')">🔭 Pull-Out</button>
+                <button type="button" class="vstudio-cam-chip" data-cam="orbital" onclick="selectStudioCamera('orbital')">🌀 360° Orbital</button>
+                <button type="button" class="vstudio-cam-chip" data-cam="crane_up" onclick="selectStudioCamera('crane_up')">🏗️ Crane Up</button>
+                <button type="button" class="vstudio-cam-chip" data-cam="crane_down" onclick="selectStudioCamera('crane_down')">⬇️ Crane Down</button>
+                <button type="button" class="vstudio-cam-chip" data-cam="dolly_zoom" onclick="selectStudioCamera('dolly_zoom')">🎬 Dolly Zoom</button>
+                <button type="button" class="vstudio-cam-chip" data-cam="crash_zoom" onclick="selectStudioCamera('crash_zoom')">⚡ Crash Zoom</button>
+                <button type="button" class="vstudio-cam-chip" data-cam="whip_pan" onclick="selectStudioCamera('whip_pan')">💨 Whip Pan</button>
+                <button type="button" class="vstudio-cam-chip" data-cam="fpv_drone" onclick="selectStudioCamera('fpv_drone')">🚁 FPV Drone</button>
+                <button type="button" class="vstudio-cam-chip" data-cam="handheld_track" onclick="selectStudioCamera('handheld_track')">🎥 Handheld</button>
+                <button type="button" class="vstudio-cam-chip" data-cam="bullet_time" onclick="selectStudioCamera('bullet_time')">⏱️ Bullet Time</button>
+                <button type="button" class="vstudio-cam-chip" data-cam="wind_cloth_glow" onclick="selectStudioCamera('wind_cloth_glow')">🌬️ Sabit+Rüzgar</button>
+              </div>
+              <select id="videoCameraSelect" class="site-hidden" aria-label="Kamera">
+                <option value="otomatik" selected>Otomatik</option>
+                <option value="push_in">Yakınlaşma (Push-In)</option>
+                <option value="pull_out">Uzaklaşma (Pull-Out)</option>
+                <option value="orbital">Yörünge (360° Orbital)</option>
+                <option value="pan_right">Yatay Sağa (Pan Right)</option>
+                <option value="pan_left">Yatay Sola (Pan Left)</option>
+                <option value="crane_up">Vinç Yükselişi (Crane Up)</option>
+                <option value="crane_down">Vinç İnişi (Crane Down)</option>
+                <option value="dolly_zoom">Vertigo / Dolly Zoom</option>
+                <option value="crash_zoom">Hızlı Crash Zoom</option>
+                <option value="whip_pan">Kamçılı Hızlı Pan</option>
+                <option value="fpv_drone">FPV Drone Uçuşu</option>
+                <option value="handheld_track">El Kamerası Takip</option>
+                <option value="bullet_time">Bullet Time Ağır Çekim</option>
+                <option value="wind_cloth_glow">Sabit Kadraj</option>
+              </select>
+
+              <div class="vstudio-director-row">
+                <div class="site-field">
+                  <label for="videoPlaybackSpeedSelect">⏩ Akış Hızı</label>
+                  <select id="videoPlaybackSpeedSelect" class="site-select">
+                    <option value="0.5">🐢 0.5x Ağır Çekim</option>
+                    <option value="0.75">🎞️ 0.75x Yavaş</option>
+                    <option value="1.0" selected>▶️ 1.0x Standart</option>
+                    <option value="1.25">⚡ 1.25x Akıcı</option>
+                    <option value="1.5">🚀 1.5x Hızlı</option>
+                    <option value="2.0">⏩ 2.0x Hızlandırılmış</option>
+                  </select>
+                </div>
+                <div class="site-field">
+                  <label for="videoPaceModeSelect">📏 Sahne Temposu</label>
+                  <select id="videoPaceModeSelect" class="site-select">
+                    <option value="constant" selected>📏 Sabit Hız (Standart)</option>
+                    <option value="eased">🌊 Yumuşak Giriş/Çıkış</option>
+                  </select>
+                </div>
+                <div class="site-field">
+                  <label for="videoMotionIntensitySelect">🔥 Hareket Şiddeti</label>
+                  <select id="videoMotionIntensitySelect" class="site-select">
+                    <option value="low">🍃 Sakin</option>
+                    <option value="medium" selected>🎬 Doğal</option>
+                    <option value="high">🔥 Dinamik</option>
+                    <option value="extreme">⚡ Aksiyon</option>
+                  </select>
+                </div>
+                <div class="site-field">
+                  <label for="videoLightingSelect">💡 Işık / Atmosfer</label>
+                  <select id="videoLightingSelect" class="site-select">
+                    <option value="auto" selected>Otomatik</option>
+                    <option value="golden_hour">🌅 Altın Saat</option>
+                    <option value="neon_night">🌃 Neon Gece</option>
+                    <option value="studio_rim">💡 Stüdyo Rim</option>
+                    <option value="moody_fog">🌫️ Sisli Dramatik</option>
+                    <option value="daylight">☀️ Gün Işığı</option>
+                    <option value="candlelight">🕯️ Ateş / Mum</option>
+                  </select>
+                </div>
+                <div class="site-field">
+                  <label for="videoLensSelect">🔭 Lens</label>
+                  <select id="videoLensSelect" class="site-select">
+                    <option value="auto" selected>Otomatik</option>
+                    <option value="24mm_wide">24mm Geniş</option>
+                    <option value="35mm_cinema">35mm Sinema</option>
+                    <option value="50mm_natural">50mm Doğal</option>
+                    <option value="85mm_portrait">85mm Portre</option>
+                    <option value="macro_100mm">100mm Makro</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <!-- 3c. Ara Sahneler / Sahne Değişimi Zaman Çizelgesi (Higgsfield Multi-Scene) -->
+            <div class="vstudio-beats-panel" id="vstudioBeatsPanel">
+              <div class="vstudio-label-row">
+                <span class="vstudio-mini-label">🎞️ Ara Sahneler / Sahne Değişimi <span id="vstudioBeatsTotalBadge" class="vstudio-mini-hint"></span></span>
+                <button type="button" class="site-chip-btn" id="addSceneBeatBtn" onclick="addStudioSceneBeat()">+ Ara Sahne Ekle</button>
+              </div>
+              <div id="vstudioSceneBeatsList" class="vstudio-beats-list"></div>
+            </div>
+
+            <!-- 4. Aksiyon Çubuğu (Hızlı Video Modu — Varsayılan: GERÇEK AI I2V) -->
             <div id="vstudioQuickActions" class="vstudio-actions-bar">
               <button type="submit" class="site-btn site-btn-primary vstudio-cta-main" id="startProductionBtn">
-                🎬 Üretimi Başlat
+                🎬 Gerçek AI Video Üret
               </button>
-              <button type="button" class="site-btn site-btn-ghost" onclick="handleInstantCloudPreview()">
-                ⚡ Önizleme
+              <button type="button" class="site-btn site-btn-ghost" onclick="handleInstantCloudPreview()"
+                title="Önce anahtar görsel üret, beğenince I2V ile canlandır">
+                🖼️ Önce Görsel
               </button>
               <button type="button" class="site-btn site-btn-ghost"
-                onclick="handleStudioVideoSubmit(event, 'image_then_i2v')" title="Tek tıkla görsel ve video üret">
-                🚀 2 Aşama
+                onclick="handleStudioVideoSubmit(event, 'image_then_i2v', null, 'camera_motion_only')"
+                title="Hızlı 2D kamera hareketli önizleme (simülasyon)">
+                ⚡ 2D Önizleme
               </button>
             </div>
 
@@ -359,10 +504,22 @@
               </button>
             </div>
 
-            <!-- 5. Katlanabilir Gelişmiş Ayarlar (Varsayılan Kapalı — Kalabalık Sıfır) -->
+            <!-- 5. Katlanabilir Gelişmiş Ayarlar (Kanal, Karakter Kasası, Akış, Negatif Prompt) -->
             <details class="vstudio-advanced" id="studioAdvancedDrawer">
-              <summary>⚙️ Gelişmiş Ayarlar · Kanal, Model, Kamera</summary>
+              <summary>⚙️ Gelişmiş Ayarlar · Karakter Kasası, Kanal, Akış, Negatif Prompt</summary>
               <div class="vstudio-advanced-body">
+                <div class="site-field">
+                  <div class="vstudio-label-row">
+                    <label for="videoCharacterSelect" style="margin:0;">🎭 Karakter Kasası (R2V)</label>
+                    <div style="display:flex; gap:6px;">
+                      <button type="button" class="site-chip-btn" onclick="handleSaveCharacterProfile()">💾 Kaydet</button>
+                      <button type="button" class="site-chip-btn" onclick="handleDeleteCharacterProfile()">🗑️ Sil</button>
+                    </div>
+                  </div>
+                  <select id="videoCharacterSelect" class="site-select" onchange="applySelectedCharacter()">
+                    <option value="">🎭 Kayıtlı Karakter Kasası…</option>
+                  </select>
+                </div>
                 <div class="site-studio-row-2">
                   <div class="site-field">
                     <div class="vstudio-label-row">
@@ -382,9 +539,11 @@
                   <div class="site-field">
                     <label for="videoMethodSelect">Üretim Akışı</label>
                     <select id="videoMethodSelect" class="site-select">
-                      <option value="image_first_preview" selected>🖼️ Önce Görsel → Onayla → I2V</option>
-                      <option value="image_then_i2v">🎬 2 Aşama: Görsel + I2V</option>
+                      <option value="image_then_i2v" selected>🎬 Gerçek AI: Görsel + I2V (Önerilen)</option>
+                      <option value="image_first_preview">🖼️ 2 Adım: Önce Görsel → Onayla → I2V</option>
                       <option value="wan_i2v">📸 Referanstan Doğrudan I2V</option>
+                      <option value="flf2v">🏁 İlk + Son Kare Geçişi (FLF2V)</option>
+                      <option value="vace_r2v">🎭 Tutarlı Karakter R2V (VACE)</option>
                       <option value="hyperframes_motion">🎞️ Çok Sahneli Bulut Kurgu</option>
                       <option value="product_launch">🚀 Web URL → Tanıtım Videosu</option>
                       <option value="t2v_direct">📝 Metinden Video (GPU)</option>
@@ -401,50 +560,20 @@
                   <div class="site-field">
                     <label for="videoExecModeSelect">Çalıştırma</label>
                     <select id="videoExecModeSelect" class="site-select">
-                      <option value="auto" selected>⚡ Otomatik (GPU / Bulut)</option>
+                      <option value="real_i2v" selected>🎬 Gerçek AI I2V (Asla Sahte Zoom Yok)</option>
+                      <option value="auto">⚡ Otomatik (GPU / Bulut)</option>
                       <option value="gpu_queue">📦 Yalnız GPU Kuyruğu</option>
+                      <option value="camera_motion_only">🎞️ Yalnız 2D Kamera Önizleme (Simülasyon)</option>
                     </select>
                   </div>
                   <div class="site-field">
-                    <label for="videoCameraSelect">Kamera</label>
-                    <select id="videoCameraSelect" class="site-select">
-                      <option value="otomatik" selected>Otomatik</option>
-                      <option value="push_in">Yakınlaşma (Push-In)</option>
-                      <option value="pull_out">Uzaklaşma (Pull-Out)</option>
-                      <option value="orbital">Yörünge (360° Orbital)</option>
-                      <option value="pan_right">Yatay Sağa (Pan Right)</option>
-                      <option value="pan_left">Yatay Sola (Pan Left)</option>
-                      <option value="crane_up">Vinç Yükselişi (Crane Up)</option>
-                      <option value="dolly_zoom">Vertigo / Dolly Zoom</option>
-                      <option value="fpv_drone">FPV Drone Uçuşu</option>
-                      <option value="handheld_track">El Kamerası Takip</option>
-                      <option value="bullet_time">Bullet Time Ağır Çekim</option>
-                      <option value="wind_cloth_glow">Sabit Kadraj</option>
-                    </select>
-                  </div>
-                </div>
-
-                <div class="site-studio-row-2">
-                  <div class="site-field">
-                    <label for="videoImageModelSelect">Görsel Modeli</label>
+                    <label for="videoImageModelSelect">Görsel Modeli (Anahtar Kare)</label>
                     <select id="videoImageModelSelect" class="site-select">
                       <option value="flux2-klein" selected>FLUX.2 Klein 4B (Referans Kilitli)</option>
                       <option value="z-image-turbo">Z-Image Turbo 6B</option>
                       <option value="realvis-xl">RealVisXL V4.0</option>
                       <option value="animagine-xl">Animagine XL 3.1</option>
                       <option value="sdxl-turbo">SDXL Turbo</option>
-                    </select>
-                  </div>
-                  <div class="site-field">
-                    <label for="videoI2vModelSelect">Video (I2V / VACE) Modeli</label>
-                    <select id="videoI2vModelSelect" class="site-select">
-                      <option value="wan2.1-vace-1.3b">🎭 Wan 2.1 VACE 1.3B (Tutarlı Karakter + FLF2V)</option>
-                      <option value="wan2.1-i2v-14b" selected>Wan 2.1 I2V 14B (NF4)</option>
-                      <option value="wan2.2-ti2v-5b">Wan 2.2 TI2V 5B</option>
-                      <option value="ltx-video">LTX-Video</option>
-                      <option value="cogvideox-5b-i2v">CogVideoX 5B</option>
-                      <option value="svd-xt">SVD-XT</option>
-                      <option value="wan2.1-t2v-1.3b">Wan 2.1 T2V 1.3B</option>
                     </select>
                   </div>
                 </div>

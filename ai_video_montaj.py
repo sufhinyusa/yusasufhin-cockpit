@@ -68,6 +68,7 @@ def _hf_token() -> Optional[str]:
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return None
     for dosya in (
+        KOK / ".env",
         KOK.parent / "Video_Otomasyon" / "KovaLab" / ".env",
         Path("/Users/yusufsahin/Desktop/Fabrika_Products/Video_Otomasyon/KovaLab/.env"),
         Path("/Users/yusufsahin/Desktop/PYTHON PROJECTS/Fabrika/Persona/.env"),
@@ -667,11 +668,14 @@ def sahneleri_uret(
 
 def _sahne_video(sahne_png: Path, cikti: Path, genislik: int, yukseklik: int,
                  sure_sn: float, zoom_in: bool = True,
-                 hareket: Optional[str] = None) -> bool:
+                 hareket: Optional[str] = None,
+                 playback_speed: float = 1.0,
+                 pace_mode: str = "constant") -> bool:
     """Tek sahneyi gerçek float64 alt-piksel 30fps kamera hareketiyle (sıfır adım atlama) MP4'e çevirir."""
     render_fps = 30
     kare = max(render_fps, int(round(sure_sn * render_fps)))
     mod = (hareket or ("zoom_in" if zoom_in else "zoom_out")).strip().lower()
+    const_pace = str(pace_mode or "constant").strip().lower() != "eased"
 
     # 1. Öncelik: Gerçek float64 alt-piksel PIL afin motoru (sıfır integer zoompan sıçraması!)
     try:
@@ -680,14 +684,15 @@ def _sahne_video(sahne_png: Path, cikti: Path, genislik: int, yukseklik: int,
         sm = render_smooth_camera_clip(
             sahne_png, cikti, genislik, yukseklik, sure_sn,
             camera_motion=mod, fps=render_fps, audio_path=None,
+            playback_speed=playback_speed, pace_mode=pace_mode,
         )
         if sm.get("ok") and cikti.is_file() and cikti.stat().st_size > 2000:
             return True
     except Exception as e:
         logger.debug("[AIVideoMontaj] Alt-piksel kamera motoru yedeğe düştü: %s", e)
 
-    # 2. Yedek: 4× üst-örneklemeli tek-kare 30fps FFmpeg zoompan (sinüzoidal smoothstep)
-    ease = f"(0.5-0.5*cos(PI*on/{kare}))"
+    # 2. Yedek: 4× üst-örneklemeli tek-kare 30fps FFmpeg zoompan (sabit tempo veya smoothstep)
+    ease = f"(on/{kare})" if const_pace else f"(0.5-0.5*cos(PI*on/{kare}))"
     x_ifade = "iw/2-(iw/zoom/2)"
     y_ifade = "ih/2-(ih/zoom/2)"
     if mod in ("wind_cloth_glow", "locked", "static", "sabit"):
@@ -776,11 +781,10 @@ def montaj_birlestir(sahne_mp4leri: List[Path], hedef: Path,
         offset += sure_sn - gecis_sn
     filtre = filtre.rstrip(";")
 
-    preset_m = "ultrafast" if (os.environ.get("RENDER") or os.environ.get("RENDER_SERVICE_ID")) else "veryfast"
     cmd += [
         "-filter_complex", filtre,
         "-map", onceki,
-        "-c:v", "libx264", "-preset", preset_m, "-tune", "film", "-threads", "1", "-crf", "21",
+        "-c:v", "libx264", "-preset", "veryfast", "-tune", "film", "-threads", "1", "-crf", "21",
         "-pix_fmt", "yuv420p", "-movflags", "+faststart",
         str(hedef),
     ]
