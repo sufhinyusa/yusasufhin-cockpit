@@ -14,6 +14,11 @@ data/.session_secret
 data/.worker_key
 data/canli_teyit_rapor.txt
 data/contact_inquiries.jsonl
+data/job_logs/
 graft/
+.ignore
 temp/
 *.db
+*.db-shm
+*.db-wal
+*.db-journal

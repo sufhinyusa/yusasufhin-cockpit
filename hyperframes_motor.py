@@ -39,6 +39,17 @@ KOK = Path(__file__).resolve().parent
 FONT_BOLD = KOK / "static" / "fonts" / "DejaVuSans-Bold.ttf"
 FONT_REG = KOK / "static" / "fonts" / "DejaVuSans.ttf"
 
+# I2V Space istemlerine gönderilebilecek azami direktif bütçesi (karakter).
+# Kamera + lens/ışık/stil + sahne eylemi bu bütçeye sığdırılır; sığmayan
+# ikincil ifadeler (devamlılık/tempo/sadakat) kırpılır — yönetmen seçimleri kırpılmaz.
+_MOTION_PROMPT_BUDGET = 900
+_WAN_PROMPT_LIMIT = 900
+_LTX_PROMPT_LIMIT = 700
+# Uzun zincirde tek bir geçici ağ/Space hatası tüm videoyu düşürmesin:
+_SEGMENT_RETRY_ATTEMPTS = 3
+_SEGMENT_RETRY_BACKOFF_SEC = 4.0
+
+
 
 def _ffmpeg_bin() -> str:
     try:
@@ -800,6 +811,58 @@ def _prepare_aspect_image(src: Path, dst: Path, target_w: int, target_h: int, ma
         return src
 
 
+def _enforce_resolution(mp4_path: Path, target_w: int, target_h: int) -> Tuple[bool, str]:
+    """Çıktı MP4'ü seçilen en-boy oranına mekanik olarak sabitler.
+
+    ZeroGPU I2V Space'leri kendi çözünürlüğünü döndürebiliyor (9:16 istendiğinde
+    16:9 gibi). Bu fonksiyon gerçek çözünürlüğü ölçer; hedefle uyuşmuyorsa
+    kırp+ölçekle yeniden kodlar. Böylece "dikey seçtim ama yatay çıktı" durumu
+    sessizce kabul edilmez. Dönen: (yeniden_kodlandı_mı, açıklama).
+    """
+    p = Path(mp4_path)
+    if not p.is_file():
+        return False, "dosya yok"
+    try:
+        from video_render import _medya_akislari_tara
+        meta = _medya_akislari_tara(p) or {}
+    except Exception:
+        return False, "ölçüm yapılamadı"
+    gw, gh = int(meta.get("genislik") or 0), int(meta.get("yukseklik") or 0)
+    if gw <= 0 or gh <= 0:
+        return False, "çözünürlük okunamadı"
+    tw = int(target_w) - (int(target_w) % 2)
+    th = int(target_h) - (int(target_h) % 2)
+    if (gw, gh) == (tw, th):
+        return False, f"{gw}x{gh} (hedefe uygun)"
+    ff = _ffmpeg_bin()
+    gecici = p.with_name(f".{p.stem}.{time.time_ns()}.fixres.mp4")
+    vf = f"scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th},setsar=1,format=yuv420p"
+    cmd = [
+        ff, "-y", "-hide_banner", "-loglevel", "error", "-i", str(p),
+        "-vf", vf, "-c:v", "libx264", "-preset", "ultrafast" if os.environ.get("RENDER") else "veryfast",
+        "-crf", "22", "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", str(gecici),
+    ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    except subprocess.TimeoutExpired:
+        gecici.unlink(missing_ok=True)
+        return False, f"{gw}x{gh} → {tw}x{th} düzeltmesi zaman aşımına uğradı"
+    if r.returncode != 0 or not gecici.is_file() or gecici.stat().st_size < 4096:
+        gecici.unlink(missing_ok=True)
+        return False, f"{gw}x{gh} → {tw}x{th} düzeltmesi başarısız ({str(r.stderr or '')[:120]})"
+    os.replace(gecici, p)
+    return True, f"{gw}x{gh} → {tw}x{th} (yeniden çerçevelendi)"
+
+
+def _audio_stream_present(mp4_path: Path) -> bool:
+    """MP4'te gerçek bir ses akışı var mı (ffprobe ile) — sessiz çıktıyı yakalar."""
+    try:
+        from video_render import _medya_akislari_tara
+        return bool((_medya_akislari_tara(Path(mp4_path)) or {}).get("ses_var"))
+    except Exception:
+        return False
+
+
 def _extract_first_gradio_file(obj: Any) -> Optional[Path]:
     if isinstance(obj, str) and os.path.isfile(obj):
         return Path(obj)
@@ -833,7 +896,15 @@ def _build_higgsfield_motion_prompt(
     pace_mode: str = "constant",
     is_continuation: bool = False,
 ) -> str:
-    """Türkçe/İngilizce sahne eylemini Higgsfield kamera/ışık/lens/sabit-tempo direktifleriyle zenginleştirir."""
+    """Türkçe/İngilizce sahne eylemini Higgsfield kamera/ışık/lens/sabit-tempo direktifleriyle zenginleştirir.
+
+    Bütçe kuralı (regresyon düzeltmesi): yönetmen seçimleri — **kamera hareketi** ve
+    **lens/ışık/stil** — kullanıcı seçtiği için ASLA kırpılmaz. Eski uygulama tüm
+    parçaları sona ekleyip 520 karakterde kesiyordu; bu yüzden zengin stil/lens
+    seçimlerinde lens ve ışık direktifleri sessizce düşüyor ("seçtiğim lens
+    uygulanmıyor" şikâyetinin kök nedeni). Artık öncelik sırası:
+    kamera → lens/ışık/stil → sahne eylemi → devamlılık/tempo/sadakat.
+    """
     temiz = (prompt or "").strip()
     low = temiz.lower()
     tr_hints = [en for tr, en in _TR_ACTION_HINTS if tr in low][:3]
@@ -853,21 +924,34 @@ def _build_higgsfield_motion_prompt(
         )
     except Exception:
         pass
-    parts: List[str] = []
-    if temiz:
-        parts.append(temiz)
-    if tr_hints:
-        parts.append(", ".join(tr_hints))
+
+    parcalar: List[str] = []
+    kalan = _MOTION_PROMPT_BUDGET
+
+    def _sigdir(metin: str, *, zorunlu: bool = False) -> None:
+        nonlocal kalan
+        metin = (metin or "").strip()
+        if not metin:
+            return
+        gerek = len(metin) + (2 if parcalar else 0)
+        if gerek > kalan:
+            if not zorunlu or kalan < 24:
+                return
+            metin = metin[: max(0, kalan - 2)].rstrip(" ,")
+            gerek = len(metin) + (2 if parcalar else 0)
+        parcalar.append(metin)
+        kalan -= gerek
+
+    _sigdir(mot_mod, zorunlu=True)   # kamera hareketi (kullanıcı seçimi)
+    _sigdir(vis_mod, zorunlu=True)   # lens + ışık + stil (kullanıcı seçimi)
+    _sigdir(temiz[:200])             # sahne eylemi
+    _sigdir(", ".join(tr_hints))
     if is_continuation:
-        parts.append("seamless continuous motion maintaining exact previous walking cadence and speed without pausing or resetting")
+        _sigdir("seamless continuous motion maintaining exact previous walking cadence and speed without pausing or resetting")
     if pm != "eased":
-        parts.append("constant linear subject pace from first to last frame, zero speed oscillation between cuts")
-    if mot_mod:
-        parts.append(mot_mod)
-    if vis_mod:
-        parts.append(vis_mod)
-    parts.append("coherent identity and lighting, high cinematic fidelity")
-    return ", ".join(p for p in parts if p)[:520]
+        _sigdir("constant linear subject pace from first to last frame, zero speed oscillation between cuts")
+    _sigdir("coherent identity and lighting, high cinematic fidelity")
+    return ", ".join(p for p in parcalar if p)[:_MOTION_PROMPT_BUDGET]
 
 
 def _wan22_lightning_i2v_segment(
@@ -887,7 +971,7 @@ def _wan22_lightning_i2v_segment(
     res = client.predict(
         input_image=handle_file_fn(str(image_path)),
         last_image=handle_file_fn(str(end_image_path)) if (end_image_path and end_image_path.is_file()) else None,
-        prompt=prompt[:500] or "smooth cinematic motion",
+        prompt=(prompt[: _WAN_PROMPT_LIMIT] or "smooth cinematic motion"),
         steps=float(steps),
         negative_prompt=negative_prompt or "static frozen frame, blurry, worst quality, deformed anatomy, watermark",
         duration_seconds=dur,
@@ -923,7 +1007,7 @@ def _ltx_distilled_i2v_segment(
 ) -> Path:
     """Lightricks/ltx-video-distilled ZeroGPU yedek I2V segmenti üretir."""
     res = client.predict(
-        prompt=prompt[:450],
+        prompt=prompt[: _LTX_PROMPT_LIMIT],
         negative_prompt=negative_prompt or "static frozen frame, worst quality, inconsistent motion, blurry, distorted faces",
         input_image_filepath=handle_file_fn(str(image_path)),
         input_video_filepath=None,
@@ -1128,6 +1212,7 @@ def cloud_real_i2v_animate(
     playback_speed: float = 1.0,
     pace_mode: str = "constant",
     progress_cb: Optional[Any] = None,
+    log_cb: Optional[Any] = None,
     data_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Onaylı görselleri gerçek AI video difüzyonuyla canlandırır (Wan 2.2 I2V-14B Lightning [BULUT] → LTX-Video yedek).
@@ -1143,6 +1228,20 @@ def cloud_real_i2v_animate(
     out = Path(hedef_mp4)
     if not src.is_file():
         return {"ok": False, "error": "Kaynak görsel bulunamadı."}
+
+    def _log(asama: str, mesaj: str, level: str = "info", **ek: Any) -> None:
+        """Ayrıntılı iş loguna olay yazar (log_cb yoksa sessizce atlar)."""
+        if not callable(log_cb):
+            return
+        try:
+            log_cb(asama, mesaj, level, ek)
+        except TypeError:
+            try:
+                log_cb(f"[{asama}] {mesaj}")
+            except Exception:
+                pass
+        except Exception:
+            pass
 
     try:
         from gradio_client import Client, handle_file
@@ -1184,6 +1283,43 @@ def cloud_real_i2v_animate(
         eff_neg = f"{eff_neg}, {pace_neg}" if eff_neg else pace_neg
 
     work_dir = Path(tempfile.mkdtemp(prefix="i2v_real_"))
+    _log(
+        "i2v_hazirlik",
+        f"Gerçek I2V başladı · model={i2v_model} · oran={aspect_ratio} ({w}x{h}) · hedef={float(duration_sec or 0):.1f} sn · "
+        f"hız={sp:.2f}x · tempo={pm} · HF hesabı={len(token_pool)}",
+        "basarili",
+        aspect_ratio=aspect_ratio,
+        hedef_cozunurluk=f"{w}x{h}",
+        hedef_sure_sn=round(float(duration_sec or 0), 2),
+        playback_speed=sp,
+        pace_mode=pm,
+        camera_motion=camera_motion,
+        lens=lens,
+        lighting=lighting,
+        style_preset=style_preset,
+        hf_hesap_sayisi=len(token_pool),
+    )
+    _log(
+        "yonetmen_secimleri",
+        f"Uygulanan yönetmen direktifleri · kamera={camera_motion} · lens={lens} · ışık={lighting} · stil={style_preset} "
+        f"· hareket={motion_intensity}",
+        "info",
+        camera_motion=camera_motion,
+        lens=lens,
+        lighting=lighting,
+        style_preset=style_preset,
+        motion_intensity=motion_intensity,
+    )
+    _log(
+        "ses_girdisi",
+        (
+            f"Seslendirme dosyası bulundu: {Path(audio_path).name}"
+            if (audio_path and Path(audio_path).is_file() and Path(audio_path).stat().st_size > 500)
+            else "Seslendirme dosyası yok — çıktı sessiz (anullsrc) mux edilecek."
+        ),
+        "info",
+    )
+
     gradio_tmp_paths: List[Path] = []
     hatalar: List[str] = []
     clients_cache: Dict[Tuple[str, str], Any] = {}
@@ -1221,50 +1357,72 @@ def cloud_real_i2v_animate(
 
         last_exc: Optional[Exception] = None
         for idx_t, (lbl, tval) in enumerate(order):
-            try:
-                cl = _get_gradio_client(sp_id, lbl, tval)
-                if eng_k == "wan22":
-                    gp_out = _wan22_lightning_i2v_segment(
-                        client=cl,
-                        handle_file_fn=handle_file,
-                        image_path=img_p,
-                        end_image_path=end_p,
-                        prompt=b_prompt,
-                        negative_prompt=eff_neg,
-                        duration_sec=min(max_s, b_dur),
-                        seed=b_seed,
-                    )
-                else:
-                    gp_out = _ltx_distilled_i2v_segment(
-                        client=cl,
-                        handle_file_fn=handle_file,
-                        image_path=img_p,
-                        prompt=b_prompt,
-                        negative_prompt=eff_neg,
-                        duration_sec=min(max_s, b_dur),
-                        lw=lw,
-                        lh=lh,
-                        seed=b_seed,
-                    )
-                mark_key_success(tval)
-                if lbl not in used_token_labels:
-                    used_token_labels.append(lbl)
-                return gp_out, lbl
-            except Exception as t_err:
-                last_exc = t_err
-                is_q = _is_zerogpu_quota_error(t_err)
-                if is_q:
-                    any_quota_err = True
-                mark_key_failure(tval, 429 if is_q else None, str(t_err))
-                clients_cache.pop((sp_id, lbl), None)
-                if idx_t + 1 < len(order) and callable(progress_cb):
-                    try:
-                        progress_cb(
-                            12,
-                            f"{lbl} ZeroGPU kotası doldu → sonraki HF hesabına ({order[idx_t + 1][0]}) geçiliyor…",
+            # Geçici ağ/Space uyku hataları uzun (60-180 sn) zinciri koparmasın:
+            # kota DIŞI hatalar için aynı hesapta kısa bekleyip yeniden denenir.
+            for deneme in range(_SEGMENT_RETRY_ATTEMPTS):
+                try:
+                    cl = _get_gradio_client(sp_id, lbl, tval)
+                    if eng_k == "wan22":
+                        gp_out = _wan22_lightning_i2v_segment(
+                            client=cl,
+                            handle_file_fn=handle_file,
+                            image_path=img_p,
+                            end_image_path=end_p,
+                            prompt=b_prompt,
+                            negative_prompt=eff_neg,
+                            duration_sec=min(max_s, b_dur),
+                            seed=b_seed,
                         )
-                    except Exception:
-                        pass
+                    else:
+                        gp_out = _ltx_distilled_i2v_segment(
+                            client=cl,
+                            handle_file_fn=handle_file,
+                            image_path=img_p,
+                            prompt=b_prompt,
+                            negative_prompt=eff_neg,
+                            duration_sec=min(max_s, b_dur),
+                            lw=lw,
+                            lh=lh,
+                            seed=b_seed,
+                        )
+                    mark_key_success(tval)
+                    if lbl not in used_token_labels:
+                        used_token_labels.append(lbl)
+                    return gp_out, lbl
+                except Exception as t_err:
+                    last_exc = t_err
+                    is_q = _is_zerogpu_quota_error(t_err)
+                    if is_q:
+                        any_quota_err = True
+                    _log(
+                        "i2v_segment_hata",
+                        f"{eng_k} segmenti başarısız (hesap={lbl}, deneme={deneme + 1}/{_SEGMENT_RETRY_ATTEMPTS}): "
+                        f"{type(t_err).__name__}: {str(t_err)[:220]}",
+                        "uyari" if not is_q else "hata",
+                        engine=eng_k,
+                        hf_hesap=lbl,
+                        kota_hatasi=is_q,
+                        deneme=deneme + 1,
+                    )
+                    if is_q:
+                        mark_key_failure(tval, 429, str(t_err))
+                        clients_cache.pop((sp_id, lbl), None)
+                        break
+                    if deneme + 1 < _SEGMENT_RETRY_ATTEMPTS:
+                        time.sleep(_SEGMENT_RETRY_BACKOFF_SEC * (deneme + 1))
+                        clients_cache.pop((sp_id, lbl), None)
+                        continue
+                    mark_key_failure(tval, None, str(t_err))
+                    clients_cache.pop((sp_id, lbl), None)
+                    break
+            if idx_t + 1 < len(order) and callable(progress_cb):
+                try:
+                    progress_cb(
+                        12,
+                        f"{lbl} ZeroGPU kotası doldu → sonraki HF hesabına ({order[idx_t + 1][0]}) geçiliyor…",
+                    )
+                except Exception:
+                    pass
                 continue
         raise last_exc or RuntimeError(f"{eng_k} tüm HF hesaplarında başarısız.")
 
@@ -1283,6 +1441,18 @@ def cloud_real_i2v_animate(
             )
             segment_mp4s: List[Path] = []
             chain_warning = ""
+            _log(
+                "i2v_plan",
+                f"{engine_key} motoru için {len(beats)} segment planlandı · "
+                f"segment süreleri={[round(float(b['duration_sec']), 2) for b in beats]} · "
+                f"motor tavanı={max_seg} sn",
+                "info",
+                engine=engine_key,
+                segment_sayisi=len(beats),
+                motor_tavan_sn=max_seg,
+                hedef_sure_sn=round(float(duration_sec or 0), 2),
+            )
+
             backup_key, backup_space, backup_max_seg = (
                 ("ltx", LTX_DISTILLED_SPACE, 5.0) if engine_key == "wan22" else ("wan22", WAN22_LIGHTNING_SPACE, 8.0)
             )
@@ -1350,6 +1520,15 @@ def cloud_real_i2v_animate(
                                     f"ZeroGPU kotası nedeniyle hedef {float(duration_sec):.0f} sn yerine "
                                     f"{len(segment_mp4s)}/{len(beats)} sahne üretilebildi ({type(seg_err).__name__})."
                                 )
+                                _log(
+                                    "i2v_zincir_kirildi",
+                                    chain_warning + f" Ayrıntı: {str(seg_err)[:220]}",
+                                    "hata",
+                                    engine=engine_key,
+                                    segment=seg_idx + 1,
+                                    segment_toplam=len(beats),
+                                    hedef_sure_sn=round(float(duration_sec or 0), 2),
+                                )
                                 break
                         else:
                             raise
@@ -1363,6 +1542,18 @@ def cloud_real_i2v_animate(
                     except OSError:
                         gradio_tmp_paths.append(gp_path)
                     segment_mp4s.append(yerel_seg)
+                    _log(
+                        "i2v_segment_tamam",
+                        f"Sahne {seg_idx + 1}/{len(beats)} üretildi ({engine_key}, hesap={_used_lbl}, "
+                        f"istenen={float(beat['duration_sec']):.2f} sn, dosya={yerel_seg.stat().st_size // 1024} KB)",
+                        "basarili",
+                        engine=engine_key,
+                        segment=seg_idx + 1,
+                        segment_toplam=len(beats),
+                        hf_hesap=_used_lbl,
+                        dosya_kb=yerel_seg.stat().st_size // 1024,
+                    )
+
                     if seg_idx + 1 < len(beats) and beats[seg_idx + 1].get("image_path") is None:
                         son_kare = _extract_last_frame(
                             yerel_seg,
@@ -1376,6 +1567,12 @@ def cloud_real_i2v_animate(
             except Exception as eng_err:
                 hatalar.append(f"{engine_key}: {type(eng_err).__name__}: {str(eng_err)[:120]}")
                 logger.info("[HyperFrames] %s I2V başarısız: %s", engine_key, str(eng_err)[:160])
+                _log(
+                    "i2v_motor_hatasi",
+                    f"{engine_key} motoru başarısız: {type(eng_err).__name__}: {str(eng_err)[:300]}",
+                    "hata",
+                    engine=engine_key,
+                )
                 continue
 
             if not segment_mp4s:
@@ -1445,10 +1642,90 @@ def cloud_real_i2v_animate(
             if r.returncode != 0 and len(vf_parts) > 1:
                 cmd_no_sub = [x if not x.startswith("scale=") else vf_parts[0] for x in cmd]
                 r = subprocess.run(cmd_no_sub, capture_output=True, text=True, timeout=95)
-            if r.returncode != 0 or not gecici.is_file():
+            mux_dustu = r.returncode != 0 or not gecici.is_file()
+            if mux_dustu:
+                # Sessiz çıktıya düşme riski: ham birleşimde ses akışı YOKTUR (-an).
+                # Önce sesi koruyan sade bir mux denenir; o da düşerse durum loglanır.
+                _log(
+                    "mux_hatasi",
+                    f"FFmpeg mux başarısız (rc={r.returncode}): {str(r.stderr or '')[:400]} — sade mux yeniden deneniyor.",
+                    "uyari",
+                    ffmpeg_rc=r.returncode,
+                    ffmpeg_stderr=str(r.stderr or "")[:800],
+                )
                 gecici.unlink(missing_ok=True)
-                shutil.copy2(merged_raw, gecici)
+                sade = [
+                    ff, "-y", "-hide_banner", "-loglevel", "error", "-i", str(merged_raw),
+                ]
+                if has_audio:
+                    sade += ["-i", str(audio_path), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+                             "-c:a", "aac", "-b:a", "128k", "-shortest"]
+                else:
+                    sade += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+                             "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+                             "-c:a", "aac", "-b:a", "128k", "-shortest"]
+                sade += ["-movflags", "+faststart", str(gecici)]
+                r2 = subprocess.run(sade, capture_output=True, text=True, timeout=95)
+                if r2.returncode != 0 or not gecici.is_file():
+                    _log(
+                        "mux_sessiz_cikti",
+                        f"Sade mux de başarısız (rc={r2.returncode}) — ses akışı olmadan kopyalanıyor: "
+                        f"{str(r2.stderr or '')[:300]}",
+                        "hata",
+                        ffmpeg_rc=r2.returncode,
+                    )
+                    gecici.unlink(missing_ok=True)
+                    shutil.copy2(merged_raw, gecici)
+                else:
+                    _log("mux_tamam", "Sade mux ile ses akışı korunarak birleştirildi.", "basarili")
             os.replace(gecici, out)
+
+            # En-boy oranı mekanik garantisi: Space farklı çözünürlük döndürdüyse düzelt.
+            duzeltildi, coz_aciklama = _enforce_resolution(out, w, h)
+            _log(
+                "oran_dogrulama",
+                f"En-boy oranı doğrulaması ({aspect_ratio}): {coz_aciklama}",
+                "uyari" if duzeltildi else "basarili",
+                aspect_ratio=aspect_ratio,
+                hedef_cozunurluk=f"{w}x{h}",
+                duzeltme_uygulandi=bool(duzeltildi),
+            )
+
+            ses_var = _audio_stream_present(out)
+            if has_audio and not ses_var:
+                _log(
+                    "ses_eksik",
+                    "Seslendirme dosyası vardı ama çıktı MP4'te ses akışı bulunamadı — mux yeniden denenecek.",
+                    "hata",
+                )
+                yeniden = out.with_name(f".{out.stem}.{time.time_ns()}.audiomux.mp4")
+                r3 = subprocess.run(
+                    [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", str(out), "-i", str(audio_path),
+                     "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
+                     "-af", f"apad=whole_dur={max(1.0, hedef_mux_dur):.3f}",
+                     "-t", f"{max(1.0, hedef_mux_dur):.3f}", "-movflags", "+faststart", str(yeniden)],
+                    capture_output=True, text=True, timeout=180,
+                )
+                if r3.returncode == 0 and yeniden.is_file() and _audio_stream_present(yeniden):
+                    os.replace(yeniden, out)
+                    ses_var = True
+                    _log("ses_tamam", "Ses akışı ikinci mux ile başarıyla eklendi.", "basarili")
+                else:
+                    yeniden.unlink(missing_ok=True)
+                    _log(
+                        "ses_basarisiz",
+                        f"Ses akışı eklenemedi (rc={r3.returncode}): {str(r3.stderr or '')[:300]}",
+                        "hata",
+                        ffmpeg_rc=r3.returncode,
+                    )
+            elif ses_var:
+                _log("ses_tamam", "Çıktı MP4'te ses akışı doğrulandı.", "basarili")
+            else:
+                _log(
+                    "ses_yok",
+                    "Çıktı sessiz (seslendirme seçilmedi veya TTS üretilemedi) — boş ses akışı eklendi.",
+                    "uyari",
+                )
 
             try:
                 from video_render import video_kalite_denetle
@@ -1476,6 +1753,7 @@ def cloud_real_i2v_animate(
                 "path": out,
                 "file_size_bytes": out.stat().st_size,
                 "resolution": f"{kalite.get('genislik') or w}x{kalite.get('yukseklik') or h}",
+                "requested_resolution": f"{w}x{h}",
                 "duration_sec": round(float(kalite.get("sure_sn") or hedef_mux_dur), 2),
                 "playback_speed": sp,
                 "pace_mode": pm,
@@ -1483,6 +1761,11 @@ def cloud_real_i2v_animate(
                 "motion_score": mscore,
                 "duration_warning": chain_warning or None,
                 "used_hf_accounts": used_token_labels,
+                "audio": {
+                    "requested": bool(has_audio),
+                    "stream_present": bool(ses_var),
+                    "source": Path(audio_path).name if has_audio else None,
+                },
                 "kalite": kalite,
                 "simulasyon": False,
                 "video_difuzyonu": True,
@@ -1494,6 +1777,13 @@ def cloud_real_i2v_animate(
             "kotasız üretim için [YEREL] Mac modelini seçin veya API Şelalesi'ne ek HF_TOKEN ekleyin.)"
             if any_quota_err
             else ""
+        )
+        _log(
+            "i2v_basarisiz",
+            "Bulut I2V motorları yanıt vermedi → " + " | ".join(hatalar) + quota_hint,
+            "hata",
+            kota_tukendi=bool(any_quota_err),
+            denenen_hesap=len(token_pool),
         )
         return {
             "ok": False,

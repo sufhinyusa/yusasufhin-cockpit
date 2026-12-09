@@ -11,8 +11,13 @@ video_factory/
 data/.session_secret
 data/.worker_key
 data/contact_inquiries.jsonl
+data/job_logs/
 data/youtube_auth/
 graft/
+.ignore
 tests/
 temp/
 *.db
+*.db-shm
+*.db-wal
+*.db-journal

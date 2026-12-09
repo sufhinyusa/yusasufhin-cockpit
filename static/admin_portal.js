@@ -73,6 +73,7 @@
       tabNavAudio: canMus || canVid,
       tabNavChannels: canVid,
       tabNavGpu: canVid,
+      tabNavSecurity: admin,
       mobTabHub: true,
       mobTabMac: canFab,
       mobTabVideo: canVid,
@@ -95,6 +96,7 @@
       renderUserSectionSlot('muzikUsersSlot', 'muzik');
       window.refreshAllUserLists();
       window.loadContactRecipients();
+      if (window.loadSecurityDashboard) window.loadSecurityDashboard();
     }
   };
 
@@ -791,4 +793,198 @@
       })
       .catch(function (err) { if (st) st.textContent = '❌ Hata: ' + err.message; });
   };
+
+  /* ── YÖNETİCİ GÜVENLİK, IP ERİŞİM LOGU VE SALDIRI İZLEME MERKEZİ ─────── */
+  function fmtSecTime(ts) {
+    if (!ts) return '-';
+    try {
+      var d = new Date(ts * 1000);
+      return d.toLocaleString('tr-TR', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    } catch (_) { return String(ts); }
+  }
+
+  function sevBadgeHtml(sev) {
+    var s = String(sev || 'info').toLowerCase();
+    var cls = 'sec-sev-info';
+    if (s === 'critical') cls = 'sec-sev-critical';
+    else if (s === 'high') cls = 'sec-sev-high';
+    else if (s === 'medium') cls = 'sec-sev-medium';
+    else if (s === 'low') cls = 'sec-sev-low';
+    return '<span class="sec-sev-badge ' + cls + '">' + esc(s.toUpperCase()) + '</span>';
+  }
+
+  function renderSecuritySummary(d) {
+    var t = document.getElementById('secKpiTotal');
+    var u = document.getElementById('secKpiUnique');
+    var a = document.getElementById('secKpiAttacks');
+    var b = document.getElementById('secKpiBlocked');
+    if (t) t.textContent = String(d.total_requests || 0);
+    if (u) u.textContent = String(d.unique_ips || 0);
+    if (a) a.textContent = String(d.total_attacks || 0) + (d.critical_high_attacks ? ' (' + d.critical_high_attacks + ' kritik/yüksek)' : '');
+    if (b) b.textContent = String(d.blocked_count || 0);
+
+    var bd = document.getElementById('secBreakdownWrap');
+    if (bd) {
+      var arr = Array.isArray(d.attack_breakdown) ? d.attack_breakdown : [];
+      bd.innerHTML = arr.length
+        ? arr.map(function (it) {
+            return '<span class="sec-chip">' + sevBadgeHtml(it.severity) + ' <code>' + esc(it.attack_type) + '</code>: <strong>' + esc(it.count) + '</strong></span>';
+          }).join('')
+        : '<span style="font-size:0.8rem; color:var(--site-accent);">Seçili pencerede saldırı imzası saptanmadı.</span>';
+    }
+
+    var topWrap = document.getElementById('secTopIpsWrap');
+    if (topWrap) {
+      var ips = Array.isArray(d.top_ips) ? d.top_ips : [];
+      topWrap.innerHTML = ips.length
+        ? ips.map(function (row) {
+            var btn = row.blocked
+              ? '<button type="button" class="site-chip-btn" data-sec-unblock="' + esc(row.ip) + '">Engeli Kaldır</button>'
+              : '<button type="button" class="site-chip-btn" data-sec-block="' + esc(row.ip) + '">Engelle</button>';
+            return (
+              '<div class="sec-ip-row">' +
+              '  <div><code class="sec-mono">' + esc(row.ip) + '</code>' + (row.country ? ' <span class="sec-country">' + esc(row.country) + '</span>' : '') +
+              '  <div style="font-size:0.74rem; color:var(--site-text-dim);">İstek: ' + esc(row.requests) + ' · Saldırı: <strong>' + esc(row.attacks) + '</strong> · Son: ' + esc(fmtSecTime(row.last_seen)) + '</div></div>' +
+              '  <div>' + btn + '</div>' +
+              '</div>'
+            );
+          }).join('')
+        : '<div class="site-empty">Henüz kayıtlı ziyaretçi IP yok.</div>';
+    }
+
+    var blkWrap = document.getElementById('secBlockedListWrap');
+    if (blkWrap) {
+      var blks = Array.isArray(d.blocked_ips) ? d.blocked_ips : [];
+      blkWrap.innerHTML = blks.length
+        ? blks.map(function (r) {
+            return (
+              '<div class="sec-ip-row">' +
+              '  <div><code class="sec-mono">' + esc(r.ip) + '</code> <span style="font-size:0.75rem; color:var(--site-text-dim);">' + esc(r.reason) + '</span></div>' +
+              '  <button type="button" class="site-chip-btn" data-sec-unblock="' + esc(r.ip) + '">Kaldır</button>' +
+              '</div>'
+            );
+          }).join('')
+        : '<div style="font-size:0.78rem; color:var(--site-text-dim);">Aktif engelli IP yok.</div>';
+    }
+  }
+
+  function renderSecurityEvents(events) {
+    var tb = document.getElementById('secEventsTbody');
+    if (!tb) return;
+    if (!Array.isArray(events) || !events.length) {
+      tb.innerHTML = '<tr><td colspan="7" style="text-align:center; color:var(--site-text-dim);">Filtreye uyan kayıt bulunamadı.</td></tr>';
+      return;
+    }
+    tb.innerHTML = events.map(function (ev) {
+      var actBtn = ev.blocked
+        ? '<button type="button" class="site-chip-btn" data-sec-unblock="' + esc(ev.ip) + '">Kaldır</button>'
+        : '<button type="button" class="site-chip-btn" data-sec-block="' + esc(ev.ip) + '">Engelle</button>';
+      return (
+        '<tr>' +
+        '  <td class="sec-mono">' + esc(fmtSecTime(ev.ts)) + '</td>' +
+        '  <td class="sec-mono">' + esc(ev.ip) + (ev.country ? ' <span class="sec-country">' + esc(ev.country) + '</span>' : '') + '</td>' +
+        '  <td>' + sevBadgeHtml(ev.severity) + '</td>' +
+        '  <td><code>' + esc(ev.attack_type) + '</code></td>' +
+        '  <td class="sec-mono" title="' + esc(ev.details || ev.user_agent || '') + '">' + esc(ev.method) + ' ' + esc(ev.path) + (ev.query ? '?' + esc(ev.query) : '') + '</td>' +
+        '  <td class="sec-mono">' + esc(ev.status_code) + '</td>' +
+        '  <td>' + actBtn + '</td>' +
+        '</tr>'
+      );
+    }).join('');
+  }
+
+  window.loadSecurityDashboard = function () {
+    if (!isAdmin()) return;
+    var hoursEl = document.getElementById('secWindowHours');
+    var hours = hoursEl ? Number(hoursEl.value || 24) : 24;
+    var onlyChk = document.getElementById('secOnlyAttacksChk');
+    var sevEl = document.getElementById('secSeverityFilter');
+    var ipEl = document.getElementById('secIpFilterInput');
+
+    var qs = '?limit=120'
+      + (onlyChk && onlyChk.checked ? '&only_attacks=true' : '')
+      + (sevEl && sevEl.value ? '&severity=' + encodeURIComponent(sevEl.value) : '')
+      + (ipEl && ipEl.value.trim() ? '&ip=' + encodeURIComponent(ipEl.value.trim()) : '');
+
+    af('/api/admin/security/summary?hours=' + encodeURIComponent(hours))
+      .then(function (r) { return r.json(); })
+      .then(function (d) { if (d && d.success) renderSecuritySummary(d); })
+      .catch(function () {});
+
+    af('/api/admin/security/events' + qs)
+      .then(function (r) { return r.json(); })
+      .then(function (d) { if (d && d.success) renderSecurityEvents(d.events || []); })
+      .catch(function () {});
+  };
+
+  function blockIpAction(ip, reason, hours) {
+    var msg = document.getElementById('secBlockStatusMsg');
+    af('/api/admin/security/block', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ip: ip, reason: reason || 'Yönetici panelinden engellendi', hours: hours })
+    })
+      .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+      .then(function (res) {
+        if (msg) {
+          msg.textContent = res.ok ? ('Engellendi: ' + ip) : ('Hata: ' + ((res.d && res.d.detail) || 'İşlem başarısız'));
+          msg.style.color = res.ok ? 'var(--site-accent)' : 'var(--site-danger)';
+        }
+        window.loadSecurityDashboard();
+      })
+      .catch(function (err) { if (msg) msg.textContent = 'Hata: ' + err.message; });
+  }
+
+  function unblockIpAction(ip) {
+    var msg = document.getElementById('secBlockStatusMsg');
+    af('/api/admin/security/unblock', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ip: ip })
+    })
+      .then(function () {
+        if (msg) { msg.textContent = 'Engel kaldırıldı: ' + ip; msg.style.color = 'var(--site-accent)'; }
+        window.loadSecurityDashboard();
+      })
+      .catch(function () {});
+  }
+
+  document.addEventListener('DOMContentLoaded', function () {
+    var refBtn = document.getElementById('secRefreshBtn');
+    if (refBtn) refBtn.addEventListener('click', window.loadSecurityDashboard);
+    ['secWindowHours', 'secOnlyAttacksChk', 'secSeverityFilter'].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) el.addEventListener('change', window.loadSecurityDashboard);
+    });
+    var ipF = document.getElementById('secIpFilterInput');
+    if (ipF) ipF.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') window.loadSecurityDashboard(); });
+
+    var blkForm = document.getElementById('secManualBlockForm');
+    if (blkForm) {
+      blkForm.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        var ipIn = document.getElementById('secBlockIpInput');
+        var hrIn = document.getElementById('secBlockHoursInput');
+        var rsIn = document.getElementById('secBlockReasonInput');
+        var ipVal = ipIn ? ipIn.value.trim() : '';
+        if (!ipVal) return;
+        blockIpAction(ipVal, rsIn ? rsIn.value.trim() : '', hrIn ? Number(hrIn.value) : 24);
+        if (ipIn) ipIn.value = '';
+        if (rsIn) rsIn.value = '';
+      });
+    }
+
+    var secView = document.getElementById('viewSecurityStudio');
+    if (secView) {
+      secView.addEventListener('click', function (ev) {
+        var btnB = ev.target.closest('[data-sec-block]');
+        if (btnB) { blockIpAction(btnB.getAttribute('data-sec-block'), 'Güvenlik tablosundan engellendi', 24); return; }
+        var btnU = ev.target.closest('[data-sec-unblock]');
+        if (btnU) { unblockIpAction(btnU.getAttribute('data-sec-unblock')); }
+      });
+    }
+
+    var tabSec = document.getElementById('tabNavSecurity');
+    if (tabSec) tabSec.addEventListener('click', window.loadSecurityDashboard);
+  });
 })();

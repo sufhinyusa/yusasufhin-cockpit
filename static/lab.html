@@ -120,6 +120,9 @@
       <button type="button" class="site-nav-pill" id="tabNavGpu" onclick="switchStudioView('gpu')">
         ⚡ GPU
       </button>
+      <button type="button" class="site-nav-pill" id="tabNavSecurity" data-admin-only="1" hidden onclick="switchStudioView('security')">
+        🛡️ Güvenlik &amp; IP
+      </button>
     </div>
 
     <!-- ═══════════════════════════════════════════════════════════════════ -->
@@ -370,10 +373,15 @@
                   <option value="Kore">Kore (TR)</option>
                   <option value="Fenrir">Fenrir (TR)</option>
                 </select>
+                <div class="vstudio-mini-hint" style="font-size:0.7rem; margin-top:3px;">
+                  🔇 <strong>Sessiz</strong> seçilirse video seslendirmesiz üretilir. Ses istiyorsanız bir ses seçin;
+                  TTS üretilemezse neden üretim logunda yazar.
+                </div>
               </div>
             </div>
             <div id="videoModelRouteHint" class="vstudio-mini-hint" style="margin:2px 0 8px; padding:6px 10px; border-radius:8px; border:1px solid var(--site-border); background:color-mix(in srgb, var(--site-bg-soft) 72%, transparent); font-size:0.76rem;">
               ☁️ Bulut HF ZeroGPU Şelalesi · Kotasız sınırsız 60–180 sn üretim için <strong>🍎 LTX-2.5 MLX [YEREL]</strong> veya <strong>Wan 2.2 TI2V 5B [YEREL]</strong> seçin.
+              <br>⚠️ ZeroGPU ücretsiz kotası ~15 sn sonrasında tükenebilir; canlı bir işçi (🍎 Mac Yerel / ⚡ Kaggle) varsa iş otomatik olarak <strong>tam süreyle</strong> o işçiye devredilir ve ayrıntılı üretim logunda nedeni yazar.
             </div>
 
             <!-- 3b. Higgsfield Yönetmen Masası (Kamera Şeridi + Hareket Şiddeti · Işık · Lens) -->
@@ -1352,6 +1360,120 @@
           </div>
         </div>
       </section>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════════════════════ -->
+    <!-- 7. YÖNETİCİ GÜVENLİK, IP ERİŞİM LOGU VE SALDIRI İZLEME MERKEZİ     -->
+    <!-- ═══════════════════════════════════════════════════════════════════ -->
+    <section id="viewSecurityStudio" class="site-studio-view" data-admin-only="1" hidden>
+      <div class="site-card" style="margin-bottom:16px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px;">
+          <div>
+            <h2 style="margin:0 0 4px; font-size:1.25rem;">🛡️ Güvenlik, IP Erişim Logu ve Saldırı İzleme</h2>
+            <p style="margin:0; font-size:0.82rem; color:var(--site-text-dim);">
+              yusasufhin.com gelen ziyaretçi IP'leri, saldırı imzaları (.env, SQLi, XSS, path traversal, bot/tarayıcı, brute-force) ve tek tıkla IP engelleme.
+            </p>
+          </div>
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <select id="secWindowHours" class="site-select" style="width:auto; padding:6px 10px; font-size:0.8rem;">
+              <option value="24" selected>Son 24 Saat</option>
+              <option value="72">Son 3 Gün</option>
+              <option value="168">Son 7 Gün</option>
+              <option value="720">Son 30 Gün</option>
+            </select>
+            <button type="button" id="secRefreshBtn" class="site-btn site-btn-primary" style="padding:7px 14px; font-size:0.8rem;">🔄 Yenile</button>
+          </div>
+        </div>
+
+        <div class="sec-kpi-grid">
+          <div class="sec-kpi-card">
+            <span class="sec-kpi-label">Toplam İstek</span>
+            <strong class="sec-kpi-val" id="secKpiTotal">-</strong>
+          </div>
+          <div class="sec-kpi-card">
+            <span class="sec-kpi-label">Tekil Ziyaretçi IP</span>
+            <strong class="sec-kpi-val" id="secKpiUnique">-</strong>
+          </div>
+          <div class="sec-kpi-card sec-kpi-warn">
+            <span class="sec-kpi-label">Saldırı Girişimi</span>
+            <strong class="sec-kpi-val" id="secKpiAttacks">-</strong>
+          </div>
+          <div class="sec-kpi-card sec-kpi-danger">
+            <span class="sec-kpi-label">Engelli IP</span>
+            <strong class="sec-kpi-val" id="secKpiBlocked">-</strong>
+          </div>
+        </div>
+
+        <div id="secBreakdownWrap" style="display:flex; flex-wrap:wrap; gap:8px; margin-top:12px;"></div>
+      </div>
+
+      <div class="site-grid" style="grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap:16px; margin-bottom:16px;">
+        <div class="site-card">
+          <h3 style="margin:0 0 10px; font-size:1.02rem;">🚫 Manuel IP Engelle / Kaldır</h3>
+          <form id="secManualBlockForm" style="display:flex; flex-direction:column; gap:8px;" autocomplete="off">
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <input id="secBlockIpInput" type="text" class="site-input" placeholder="Örn: 185.220.101.4" style="flex:1; min-width:160px;" required>
+              <select id="secBlockHoursInput" class="site-select" style="width:auto;">
+                <option value="24" selected>24 Saat</option>
+                <option value="168">7 Gün</option>
+                <option value="720">30 Gün</option>
+                <option value="0">Kalıcı</option>
+              </select>
+            </div>
+            <input id="secBlockReasonInput" type="text" class="site-input" placeholder="Gerekçe (ör. .env taraması / brute-force)">
+            <div style="display:flex; gap:8px; align-items:center;">
+              <button type="submit" class="site-btn site-btn-primary" style="padding:7px 14px; font-size:0.8rem;">🚫 IP Engelle</button>
+              <span id="secBlockStatusMsg" style="font-size:0.78rem; color:var(--site-text-dim);" aria-live="polite"></span>
+            </div>
+          </form>
+          <div id="secBlockedListWrap" style="margin-top:12px; display:flex; flex-direction:column; gap:6px;"></div>
+        </div>
+
+        <div class="site-card">
+          <h3 style="margin:0 0 10px; font-size:1.02rem;">🌐 En Aktif &amp; Şüpheli IP Adresleri</h3>
+          <div id="secTopIpsWrap" style="display:flex; flex-direction:column; gap:6px; max-height:310px; overflow:auto;">
+            <div class="site-empty">Veri yükleniyor…</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="site-card">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+          <h3 style="margin:0; font-size:1.02rem;">📜 Canlı Erişim ve Saldırı Kayıtları</h3>
+          <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+            <label style="display:inline-flex; align-items:center; gap:5px; font-size:0.8rem; cursor:pointer;">
+              <input type="checkbox" id="secOnlyAttacksChk" style="width:auto;"> Yalnız Saldırılar
+            </label>
+            <select id="secSeverityFilter" class="site-select" style="width:auto; padding:5px 8px; font-size:0.78rem;">
+              <option value="">Tüm Seviyeler</option>
+              <option value="critical">CRITICAL</option>
+              <option value="high">HIGH</option>
+              <option value="medium">MEDIUM</option>
+              <option value="low">LOW</option>
+              <option value="info">INFO</option>
+            </select>
+            <input id="secIpFilterInput" type="text" class="site-input" placeholder="IP filtrele..." style="width:150px; padding:5px 8px; font-size:0.78rem;">
+          </div>
+        </div>
+        <div style="overflow-x:auto;">
+          <table class="sec-log-table">
+            <thead>
+              <tr>
+                <th>Zaman</th>
+                <th>IP / Ülke</th>
+                <th>Seviye</th>
+                <th>Tür</th>
+                <th>İstek</th>
+                <th>Kod</th>
+                <th>İşlem</th>
+              </tr>
+            </thead>
+            <tbody id="secEventsTbody">
+              <tr><td colspan="7" style="text-align:center; color:var(--site-text-dim);">Kayıtlar yükleniyor…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
     </section>
 
   </div>

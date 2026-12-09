@@ -18,6 +18,7 @@ import secrets
 import threading
 import urllib.parse
 import logging
+import shutil
 from dataclasses import asdict
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple, Callable
@@ -74,6 +75,19 @@ app.add_middleware(
 )
 
 _REQ_COUNT = 0
+_SECURITY_LOG_CACHE: Dict[str, Any] = {"dir": "", "inst": None}
+
+
+def _get_security_log():
+    """DATA_DIR altında kalıcı SQLite IP erişim ve saldırı deposunu döner."""
+    from security_access_log import SecurityAccessLog
+
+    hedef_dir = str(DATA_DIR.resolve())
+    if _SECURITY_LOG_CACHE["inst"] is None or _SECURITY_LOG_CACHE["dir"] != hedef_dir:
+        _SECURITY_LOG_CACHE["inst"] = SecurityAccessLog(DATA_DIR / "security_access.db")
+        _SECURITY_LOG_CACHE["dir"] = hedef_dir
+    return _SECURITY_LOG_CACHE["inst"]
+
 
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
@@ -82,14 +96,60 @@ async def add_security_headers(request: Request, call_next):
     if _REQ_COUNT % 50 == 0:
         import gc
         gc.collect()
-    # Yetkisiz medya erişimini engelle (/static/media/* veya /media/* doğrudan servis edilemez)
     req_path = request.url.path.lower()
+    client_ip = get_client_ip(request)
+    cf_country = (request.headers.get("cf-ipcountry") or "").strip()
+    user_agent = (request.headers.get("user-agent") or "").strip()
+
+    sec_log = None
+    if req_path not in ("/ping", "/healthz"):
+        try:
+            sec_log = _get_security_log()
+            engelli, engel_neden = sec_log.ip_engelli_mi(client_ip)
+            if engelli:
+                sec_log.kaydet(
+                    ip=client_ip,
+                    method=request.method,
+                    path=request.url.path,
+                    query=request.url.query,
+                    status_code=403,
+                    user_agent=user_agent,
+                    country_hint=cf_country,
+                )
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": f"Erişim engellendi: {engel_neden or 'Güvenlik politikası'}"},
+                )
+        except Exception:
+            sec_log = None
+
+    # Yetkisiz medya erişimini engelle (/static/media/* veya /media/* doğrudan servis edilemez)
     if req_path.startswith("/static/media") or req_path.startswith("/media/"):
-        return JSONResponse(
+        resp_403 = JSONResponse(
             status_code=403,
             content={"detail": "Medya dosyalarına doğrudan erişim engellendi; yetkili /api/media/file ucunu kullanın."},
         )
+        if sec_log is not None:
+            sec_log.kaydet(
+                ip=client_ip, method=request.method, path=request.url.path,
+                query=request.url.query, status_code=403, user_agent=user_agent, country_hint=cf_country,
+            )
+        return resp_403
+
     response = await call_next(request)
+    if sec_log is not None:
+        try:
+            sec_log.kaydet(
+                ip=client_ip,
+                method=request.method,
+                path=request.url.path,
+                query=request.url.query,
+                status_code=response.status_code,
+                user_agent=user_agent,
+                country_hint=cf_country,
+            )
+        except Exception:
+            pass
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
@@ -727,6 +787,102 @@ def _update_job_fields(job_id: str, fields: Dict[str, Any]) -> None:
         logger.debug("[Jobs] İş güncellemesi yazılamadı (%s): %s", job_id, e)
 
 
+def _job_log(job_id: str, asama: str, mesaj: str, level: str = "info", **ek: Any) -> None:
+    """Video işinin ayrıntılı log hattına olay yazar (kalıcı JSONL + canlı bellek).
+
+    Kural 1: burada yalnızca gerçekten olan biten yazılır; başarısız adımlar
+    `level="hata"` ile kaydedilir, sessizce yutulmaz.
+    """
+    try:
+        import studio_job_log
+        studio_job_log.configure(DATA_DIR)
+        studio_job_log.log_event(job_id, asama, mesaj, level, **ek)
+    except Exception as e:  # log hattı asla üretimi düşürmez
+        logger.debug("[JobLog] yazılamadı (%s): %s", job_id, e)
+
+
+def _job_log_tail(job_id: str, limit: int = 30) -> List[Dict[str, Any]]:
+    """İşin son log olaylarını döner (API yanıtlarına gömülür)."""
+    try:
+        import studio_job_log
+        studio_job_log.configure(DATA_DIR)
+        return studio_job_log.tail(job_id, limit=limit)
+    except Exception:
+        return []
+
+
+def _auto_worker_devri(eski: Dict[str, Any], neden: str) -> Optional[Dict[str, Any]]:
+    """ZeroGPU kotası hedef süreye yetmediğinde işi canlı Mac/Kaggle işçisine devreder.
+
+    Kök neden: bulut ZeroGPU kotası 15 sn civarında tükenince zincir kırılıyor ve
+    kullanıcı istediğinden kısa video alıyordu. Canlı bir işçi (yerel Mac veya
+    Kaggle/Colab GPU) varsa iş TAM süreyle orada üretilir. Kural 1: yeni iş kaydı
+    hangi motorun **neden** devraldığını açıkça yazar; canlı işçi yoksa sahte
+    kuyruk açılmaz ve `None` döner.
+    """
+    mac_on = _has_live_mac_worker()
+    gpu_on = _has_live_cloud_gpu_worker()
+    if not (mac_on or gpu_on):
+        return None
+    eski_id = str(eski.get("job_id") or eski.get("id") or "")
+    if not eski_id:
+        return None
+    yeni_id = _new_job_id()
+    hedef = "mac_local" if mac_on else "kaggle_32gb"
+    yeni_model = "wan2.2-ti2v-5b" if mac_on else "wan2.1-i2v-14b"
+    input_url = None
+    for ad in (f"{eski_id}_input.png", f"{eski_id}_preview.png"):
+        src = MEDIA_DIR / ad
+        if src.is_file():
+            shutil.copy2(src, MEDIA_DIR / f"{yeni_id}_input.png")
+            input_url = f"/api/worker/input/{yeni_id}"
+            break
+    for ek in (".wav", ".srt", ".ass"):
+        kaynak = MEDIA_DIR / f"{eski_id}{ek}"
+        if kaynak.is_file():
+            shutil.copy2(kaynak, MEDIA_DIR / f"{yeni_id}{ek}")
+    yeni_is: Dict[str, Any] = {
+        **eski,
+        "id": yeni_id,
+        "job_id": yeni_id,
+        "parent_job_id": eski_id,
+        "i2v_model": yeni_model,
+        "video_model": yeni_model,
+        "render_target": hedef,
+        "method": "wan_i2v" if input_url else eski.get("method"),
+        "mode": "wan_i2v" if input_url else eski.get("mode"),
+        "input_image_url": input_url or eski.get("input_image_url"),
+        "audio_url": f"/api/worker/audio/{yeni_id}" if (MEDIA_DIR / f"{yeni_id}.wav").is_file() else eski.get("audio_url"),
+        "subtitle_url": f"/api/worker/subtitle/{yeni_id}" if (MEDIA_DIR / f"{yeni_id}.srt").is_file() else eski.get("subtitle_url"),
+        "output_url": None,
+        "download_url": None,
+        "gpu_kuyruk": True,
+        "gpu_durum": "bekliyor",
+        "status": "kuyrukta (🍎 Mac Yerel İşçi alıyor…)" if mac_on else "kuyrukta (⚡ GPU İşçisi alıyor…)",
+        "progress_pct": 0,
+        "simulasyon": False,
+        "created_at": time.time(),
+        "message": (
+            f"ZeroGPU kotası hedef süreye yetmedi ({neden}) — iş TAM süreyle "
+            f"{'🍎 Mac Yerel (Wan 2.2 TI2V-5B)' if mac_on else '⚡ Kaggle/Colab GPU'} işçisine devredildi."
+        ),
+    }
+    yeni_is.pop("claimed_by", None)
+    yeni_is.pop("claimed_at", None)
+    _append_job_record(yeni_is)
+    _job_log(
+        eski_id,
+        "isciye_devredildi",
+        f"Kota yetmediği için tam süreli üretim {hedef} işçisine devredildi → yeni bilet {yeni_id}",
+        "uyari",
+        yeni_job_id=yeni_id,
+        hedef=hedef,
+        i2v_model=yeni_model,
+        neden=str(neden)[:200],
+    )
+    return yeni_is
+
+
 def _launch_async_video_render(
     job_id: str,
     task_data: Dict[str, Any],
@@ -740,6 +896,19 @@ def _launch_async_video_render(
     task_data["async_job"] = True
     task_data["message"] = "Gerçek AI video üretimi arka planda başlatıldı; ilerleme canlı güncelleniyor…"
     _append_job_record(dict(task_data))
+    _job_log(
+        job_id,
+        "is_baslatildi",
+        f"Arka plan video işi başladı · yöntem={task_data.get('method')} · model={task_data.get('i2v_model')} · "
+        f"oran={task_data.get('aspect_ratio')} · hedef={task_data.get('sure_sn')} sn · ses={task_data.get('voice')}",
+        "basarili",
+        method=task_data.get("method"),
+        i2v_model=task_data.get("i2v_model"),
+        aspect_ratio=task_data.get("aspect_ratio"),
+        hedef_sure_sn=task_data.get("sure_sn"),
+        voice=task_data.get("voice"),
+        execution_mode=task_data.get("execution_mode"),
+    )
 
     def _on_progress(pct: int, msg: str) -> None:
         _update_job_fields(job_id, {
@@ -748,36 +917,69 @@ def _launch_async_video_render(
             "progress_pct": max(1, min(98, int(pct))),
             "message": str(msg)[:240],
         })
+        _job_log(job_id, "ilerleme", f"%{max(1, min(98, int(pct)))} · {str(msg)[:400]}", "info", progress_pct=int(pct))
 
     def _bg_worker() -> None:
         try:
             res = render_fn(_on_progress)
             if not res or not res.get("ok"):
                 err_txt = str((res or {}).get("error") or "Bulut video üretimi tamamlanamadı.")
+                _job_log(job_id, "is_basarisiz", err_txt, "hata",
+                         kota_tukendi=bool((res or {}).get("quota_exhausted")))
+                devir = None
+                if (res or {}).get("quota_exhausted"):
+                    devir = _auto_worker_devri(task_data, "ZeroGPU kotası tükendi")
                 _update_job_fields(job_id, {
                     "status": "basarisiz",
                     "gpu_durum": "basarisiz",
                     "gpu_kuyruk": False,
                     "progress_pct": 100,
                     "error": err_txt,
-                    "message": err_txt,
+                    "message": err_txt + (f" → Tam süreli üretim {devir['job_id']} biletine devredildi." if devir else ""),
                     "quota_exhausted": bool((res or {}).get("quota_exhausted")),
                     "tried_hf_accounts": (res or {}).get("tried_hf_accounts"),
                     "mac_worker_online": _has_live_mac_worker(),
+                    "auto_delegated_job_id": (devir or {}).get("job_id"),
                     "preview_image_url": (res or {}).get("preview_image_url") or task_data.get("preview_image_url"),
                 })
                 return
             job_copy = dict(task_data)
             _finalize_instant_cloud_job(job_copy, res)
+            # Kota nedeniyle kısa kalan video: canlı işçi varsa tam süreli üretime devret.
+            devir = None
+            istek_sn = float(task_data.get("sure_sn") or task_data.get("duration") or 0)
+            gercek_sn = float(job_copy.get("duration_sec") or 0)
+            if job_copy.get("duration_warning") and istek_sn > 0 and (istek_sn - gercek_sn) > 2.5:
+                devir = _auto_worker_devri(task_data, f"{gercek_sn:.1f}/{istek_sn:.0f} sn üretildi")
+                if devir:
+                    job_copy["auto_delegated_job_id"] = devir["job_id"]
+                    job_copy["message"] = str(job_copy.get("message") or "") + (
+                        f" ⚠️ Kota nedeniyle kısa kaldı; tam {istek_sn:.0f} sn üretim "
+                        f"{devir['job_id']} biletine devredildi."
+                    )
             job_copy["stages"] = [
                 {"ad": "1. Stil & Prompt Kurgusu", "durum": "tamamlandi"},
                 {"ad": f"2. {'Gerçek I2V Canlandırma' if job_copy.get('video_difuzyonu') else 'Anında Bulut Kurgu'} ({job_copy.get('kaynak', 'cloud')})", "durum": "tamamlandi"},
                 {"ad": "3. FFmpeg Kalite & YouTube Paketi", "durum": "tamamlandi"},
             ]
+            _job_log(
+                job_id,
+                "is_tamamlandi",
+                f"Video hazır · motor={job_copy.get('kaynak')} · çözünürlük={job_copy.get('resolution')} · "
+                f"süre={job_copy.get('duration_sec')} sn · segment={job_copy.get('segments')} · "
+                f"ses={((job_copy.get('audio') or {}).get('stream_present'))}",
+                "basarili",
+                kaynak=job_copy.get("kaynak"),
+                resolution=job_copy.get("resolution"),
+                duration_sec=job_copy.get("duration_sec"),
+                segments=job_copy.get("segments"),
+                duration_warning=job_copy.get("duration_warning"),
+            )
             _update_job_fields(job_id, job_copy)
         except Exception as exc:
             err_txt = f"{type(exc).__name__}: {str(exc)[:220]}"
             logger.error("[AsyncVideo] Arka plan render hatası (%s): %s", job_id, err_txt)
+            _job_log(job_id, "is_coktu", err_txt, "hata")
             _update_job_fields(job_id, {
                 "status": "basarisiz",
                 "gpu_durum": "basarisiz",
@@ -1421,6 +1623,160 @@ async def admin_delete_user(username: str, admin_sess: Dict[str, Any] = Depends(
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+# -----------------------------------------------------------------------------
+# 3b-2. YÖNETİCİ GÜVENLİK, IP ERİŞİM LOGU VE SALDIRI İZLEME MERKEZİ
+# -----------------------------------------------------------------------------
+@app.get("/api/admin/security/summary")
+async def admin_security_summary(
+    hours: int = Query(24, ge=1, le=720),
+    _admin: Dict[str, Any] = Depends(require_admin),
+):
+    """Son N saatlik tekil IP, ziyaret, saldırı türleri ve engelli IP özetini döner."""
+    sec = _get_security_log()
+    return {"success": True, **sec.ozet_getir(saat=hours)}
+
+
+@app.get("/api/admin/security/events")
+async def admin_security_events(
+    limit: int = Query(100, ge=1, le=500),
+    severity: str = Query(""),
+    attack_type: str = Query(""),
+    ip: str = Query(""),
+    only_attacks: bool = Query(False),
+    _admin: Dict[str, Any] = Depends(require_admin),
+):
+    """Filtrelenebilir canlı IP ziyaret ve saldırı olay günlüğünü döner."""
+    sec = _get_security_log()
+    events = sec.olaylari_listele(
+        limit=limit,
+        severity=severity,
+        attack_type=attack_type,
+        ip=ip,
+        only_attacks=only_attacks,
+    )
+    return {"success": True, "count": len(events), "events": events}
+
+
+@app.post("/api/admin/security/block")
+async def admin_security_block_ip(
+    req: Request,
+    admin_sess: Dict[str, Any] = Depends(require_admin),
+):
+    """Saldırgan veya şüpheli bir IP adresini süreli/kalıcı olarak engeller."""
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    hedef_ip = str(body.get("ip") or "").strip()
+    neden = str(body.get("reason") or "Yönetici panelinden engellendi").strip()
+    try:
+        saat = float(body.get("hours", 24))
+    except (TypeError, ValueError):
+        saat = 24.0
+    try:
+        kayit = _get_security_log().ip_engelle(
+            hedef_ip,
+            reason=neden,
+            hours=saat,
+            blocked_by=str(admin_sess.get("username") or "owner"),
+            caller_ip=get_client_ip(req),
+        )
+        return {"success": True, "blocked": kayit}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/admin/security/unblock")
+async def admin_security_unblock_ip(
+    req: Request,
+    _admin: Dict[str, Any] = Depends(require_admin),
+):
+    """Engelli bir IP adresinin engelini kaldırır."""
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    hedef_ip = str(body.get("ip") or "").strip()
+    if not hedef_ip:
+        raise HTTPException(status_code=400, detail="IP adresi zorunludur.")
+    kaldirildi = _get_security_log().ip_engeli_kaldir(hedef_ip)
+    return {"success": True, "ip": hedef_ip, "removed": kaldirildi}
+
+
+# -----------------------------------------------------------------------------
+# 3b-3. STÜDYO V2 — OPENSHORTS 9:16, OPENMONTAGE & AÇIK KAYNAK GPU MOTORLARI
+# -----------------------------------------------------------------------------
+@app.get("/api/studio/opensource-engines", dependencies=[Depends(require_section("video"))])
+async def studio_opensource_engines():
+    """FramePack, Wan 2.2, LivePortrait, MuseTalk, Openshorts ve ACE-Step-1.5 motor kataloğunu döner."""
+    import shutil
+    from openmontage_pipeline import GPU_ACIK_KAYNAK_MOTORLAR
+
+    ffmpeg_hazir = bool(shutil.which("ffmpeg"))
+    return {
+        "success": True,
+        "ffmpeg_available": ffmpeg_hazir,
+        "engines": GPU_ACIK_KAYNAK_MOTORLAR,
+    }
+
+
+@app.post("/api/studio/openmontage/plan", dependencies=[Depends(require_section("video"))])
+async def studio_openmontage_plan(req: Request):
+    """Konudan OpenMontage uyumlu çok-sahnelli prodüksiyon zaman çizelgesi üretir."""
+    from openmontage_pipeline import openmontage_plan_olustur
+
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    try:
+        plan = openmontage_plan_olustur(
+            str(body.get("topic") or body.get("konu") or ""),
+            sure_sn=int(body.get("duration_sec", 30)),
+            en_boy=str(body.get("aspect_ratio") or "9:16"),
+            hedef_motor=str(body.get("target_engine") or "hyperframes_motion"),
+            karakter_adi=str(body.get("character") or ""),
+        )
+        return {"success": True, "plan": plan}
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/studio/openshorts/clip", dependencies=[Depends(require_section("video"))])
+async def studio_openshorts_clip(req: Request):
+    """Mevcut stüdyo videosundan filigransız 1080x1920 (9:16) viral Shorts klipleri keser."""
+    from openshorts_motor import dikey_shorts_kes
+
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    kaynak_ad = str(body.get("source_file") or "").strip()
+    if not kaynak_ad or "/" in kaynak_ad or "\\" in kaynak_ad or ".." in kaynak_ad:
+        raise HTTPException(status_code=400, detail="Geçerli bir video dosya adı (`source_file`) belirtin.")
+
+    aday_yollar = [STATIC_DIR / "media" / kaynak_ad, BASE_DIR / "video_factory" / kaynak_ad]
+    kaynak_yol = next((p for p in aday_yollar if p.is_file() and not p.is_symlink()), None)
+    if kaynak_yol is None:
+        raise HTTPException(status_code=404, detail="Kaynak video bulunamadı.")
+
+    cikti_dir = STATIC_DIR / "media" / "openshorts"
+    sonuc = await asyncio.get_event_loop().run_in_executor(
+        None,
+        lambda: dikey_shorts_kes(
+            kaynak_yol,
+            cikti_dir,
+            BASE_DIR,
+            klip_sayisi=int(body.get("clip_count", 3)),
+            klip_suresi_sn=int(body.get("clip_duration_sec", 45)),
+            on_ek=f"os_{int(time.time())}",
+        ),
+    )
+    if not sonuc.get("ok"):
+        raise HTTPException(status_code=400, detail=sonuc.get("error") or "Klip üretilemedi.")
+    return {"success": True, **sonuc}
 
 
 # -----------------------------------------------------------------------------
@@ -2130,7 +2486,27 @@ async def get_lab_job_status(job_id: str):
     if kayit is None:
         raise HTTPException(status_code=404, detail="İş kaydı bulunamadı.")
     temiz = {k: v for k, v in kayit.items() if k not in ("input_image_path",)}
+    temiz["logs"] = _job_log_tail(jid, limit=25)
     return {"success": True, "job_id": jid, "job": temiz}
+
+
+@app.get("/api/studio/job/{job_id}/logs", dependencies=[Depends(require_section("video"))])
+async def studio_job_logs(job_id: str, limit: int = 200):
+    """Bir video işinin ayrıntılı üretim logunu (zaman damgalı olaylar) döner.
+
+    Her olay: `saat`, `asama`, `mesaj`, `duzey` ve varsa teknik alanlar
+    (engine, hf_hesap, ffmpeg_stderr, hedef_cozunurluk …). Sorun analizi için
+    "hangi aşamada ne oldu" sorusunun kanıtıdır (Kural 1: yalnız gerçek olaylar).
+    """
+    jid = _validate_job_id(job_id)
+    limit = max(1, min(400, int(limit or 200)))
+    olaylar = _job_log_tail(jid, limit=limit)
+    return {
+        "success": True,
+        "job_id": jid,
+        "count": len(olaylar),
+        "logs": olaylar,
+    }
 
 
 def _gorsel_turu(ham: bytes) -> Optional[str]:
@@ -2481,6 +2857,23 @@ def _run_instant_cloud_render_sync(
 
     MEDIA_DIR.mkdir(parents=True, exist_ok=True)
     w, h = _cozunurluk(aspect_ratio)
+    _job_log(
+        job_id,
+        "render_hazirlik",
+        f"Bulut render hazırlığı · yöntem={method} · oran={aspect_ratio} → {w}x{h} · hedef={float(duration_sec or 0):.1f} sn · "
+        f"model={i2v_model} · exec={execution_mode}",
+        "info",
+        method=method,
+        aspect_ratio=aspect_ratio,
+        hedef_cozunurluk=f"{w}x{h}",
+        hedef_sure_sn=round(float(duration_sec or 0), 2),
+        i2v_model=i2v_model,
+    )
+
+    def _log_cb(asama: str, mesaj: str, level: str = "info", ek: Optional[Dict[str, Any]] = None) -> None:
+        """hyperframes_motor içinden gelen ayrıntılı olayları iş loguna aktarır."""
+        _job_log(job_id, asama, mesaj, level, **(ek or {}))
+
     clean_prompts = [p for p in (image_prompts or []) if p and str(p).strip()] or [prompt]
     vis_extra, _ = compose_director_modifiers(
         camera_motion=camera_motion,
@@ -2516,11 +2909,20 @@ def _run_instant_cloud_render_sync(
             reference_image_path=ref_path,
         )
         if not prev.get("ok") or not hedef_png.is_file():
+            _job_log(job_id, "gorsel_basarisiz", str(prev.get("error") or "Anahtar görsel üretilemedi."), "hata")
             return {
                 "ok": False,
                 "error": prev.get("error") or "Gerçek YZ görseli üretilemedi (Pollinations devre dışı; metin kartı üretilmez).",
             }
         saglayici = str(prev.get("provider") or "cloud")
+        _job_log(
+            job_id,
+            "gorsel_hazir",
+            f"Anahtar kare hazır · sağlayıcı={saglayici} · hedef={w}x{h} · dosya={hedef_png.stat().st_size // 1024} KB",
+            "basarili",
+            saglayici=saglayici,
+            hedef_cozunurluk=f"{w}x{h}",
+        )
         preview_url = f"/api/media/file?path={hedef_png.name}"
         return {
             "ok": True,
@@ -2608,11 +3010,19 @@ def _run_instant_cloud_render_sync(
                 playback_speed=playback_speed,
                 pace_mode=pace_mode,
                 progress_cb=progress_cb,
+                log_cb=_log_cb,
                 data_dir=DATA_DIR,
             )
             if i2v_res.get("ok"):
                 res = i2v_res
             elif exec_mod == "real_i2v":
+                _job_log(
+                    job_id,
+                    "i2v_gpu_gerekli",
+                    str(i2v_res.get("error") or "Gerçek I2V motoru yanıt vermedi; GPU işçisi gerekiyor."),
+                    "hata",
+                    kota_tukendi=bool(i2v_res.get("quota_exhausted")),
+                )
                 return {
                     "ok": False,
                     "needs_gpu_worker": True,
@@ -2651,6 +3061,8 @@ def _run_instant_cloud_render_sync(
         )
         video_url = f"/api/media/file?path={hedef_mp4.name}"
         is_real_diff = bool(res.get("video_difuzyonu"))
+        if res.get("duration_warning"):
+            _job_log(job_id, "sure_uyarisi", str(res["duration_warning"]), "uyari")
         return {
             "ok": True,
             "status": "tamamlandi",
@@ -2665,10 +3077,12 @@ def _run_instant_cloud_render_sync(
             "kaynak": str(res.get("kaynak") or "bulut_hareket_i2v"),
             "file_size_bytes": res.get("file_size_bytes", 0),
             "resolution": res.get("resolution", f"{w}x{h}"),
+            "requested_resolution": res.get("requested_resolution", f"{w}x{h}"),
             "duration_sec": res.get("duration_sec", hedef_sure),
             "motion_score": res.get("motion_score"),
             "segments": res.get("segments", 1),
             "duration_warning": res.get("duration_warning"),
+            "audio": res.get("audio"),
             "kalite_raporu": res.get("kalite"),
             "open_edit_metrics": verify_onscreen_metrics(prompt, source_url or prompt),
         }
@@ -2739,6 +3153,10 @@ def _finalize_instant_cloud_job(job: Dict[str, Any], res: Dict[str, Any]) -> Dic
     job["open_edit_metrics"] = res.get("open_edit_metrics")
     job["file_size_bytes"] = res.get("file_size_bytes", 0)
     job["resolution"] = res.get("resolution")
+    if res.get("requested_resolution"):
+        job["requested_resolution"] = res["requested_resolution"]
+    if isinstance(res.get("audio"), dict):
+        job["audio"] = res["audio"]
     if res.get("duration_sec"):
         job["duration_sec"] = round(float(res["duration_sec"]), 2)
     if res.get("motion_score") is not None:
@@ -4344,6 +4762,29 @@ async def studio_video_generate(req: Request):
                     tts_bg = _burc_tts_yaz(nar_bg, voice, MEDIA_DIR / f"{job_id}.wav")
                     if tts_bg.get("ok"):
                         a_url_bg = f"/api/worker/audio/{job_id}"
+                        _job_log(
+                            job_id,
+                            "tts_tamam",
+                            f"Seslendirme hazır · motor={tts_bg.get('engine')} · süre={tts_bg.get('duration_sec')} sn · ses={voice}",
+                            "basarili",
+                            engine=tts_bg.get("engine"),
+                            tts_sure_sn=tts_bg.get("duration_sec"),
+                        )
+                    else:
+                        _job_log(
+                            job_id,
+                            "tts_basarisiz",
+                            f"Seslendirme üretilemedi ({voice}): {tts_bg.get('neden')} — video sessiz kalacak.",
+                            "hata",
+                            neden=tts_bg.get("neden"),
+                        )
+                else:
+                    _job_log(
+                        job_id,
+                        "tts_kapali",
+                        "Ses seçeneği 'Sessiz' — video seslendirme olmadan üretilecek.",
+                        "uyari",
+                    )
                 bmod_bg = _burc_modulu()
                 if bmod_bg is not None:
                     try:
@@ -4424,6 +4865,19 @@ async def studio_video_generate(req: Request):
                 )
                 if tts_info.get("ok"):
                     audio_url = f"/api/worker/audio/{job_id}"
+                    _job_log(
+                        job_id, "tts_tamam",
+                        f"Seslendirme hazır · motor={tts_info.get('engine')} · süre={tts_info.get('duration_sec')} sn · ses={voice}",
+                        "basarili", engine=tts_info.get("engine"),
+                    )
+                else:
+                    _job_log(
+                        job_id, "tts_basarisiz",
+                        f"Seslendirme üretilemedi ({voice}): {tts_info.get('neden')} — video sessiz kalacak.",
+                        "hata", neden=tts_info.get("neden"),
+                    )
+            else:
+                _job_log(job_id, "tts_kapali", "Ses seçeneği 'Sessiz' — video seslendirme olmadan üretilecek.", "uyari")
             bmod = _burc_modulu()
             if bmod is not None:
                 try:

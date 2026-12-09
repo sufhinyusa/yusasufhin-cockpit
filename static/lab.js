@@ -212,7 +212,8 @@
       audio: 'viewAudioStudio',
       channels: 'viewChannelsStudio',
       gpu: 'viewGpuStudio',
-      mac: 'viewMacStudio'
+      mac: 'viewMacStudio',
+      security: 'viewSecurityStudio'
     };
     var tabMap = {
       hub: 'tabNavHub',
@@ -221,7 +222,8 @@
       audio: 'tabNavAudio',
       channels: 'tabNavChannels',
       gpu: 'tabNavGpu',
-      mac: 'tabNavMac'
+      mac: 'tabNavMac',
+      security: 'tabNavSecurity'
     };
     var mobMap = {
       hub: 'mobTabHub',
@@ -722,6 +724,95 @@
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Ayrıntılı üretim logu (sorun analizi): /api/studio/job/<id>/logs akışı
+  // ---------------------------------------------------------------------------
+  var _studioLogTimers = {};
+
+  function _studioLogLevelStyle(level) {
+    var lv = String(level || 'info').toLowerCase();
+    if (lv === 'hata') return 'color:var(--site-danger);';
+    if (lv === 'uyari') return 'color:#f59e0b;';
+    if (lv === 'basarili') return 'color:#22c55e;';
+    return 'color:var(--site-text-dim);';
+  }
+
+  function _studioLogHtml(logs) {
+    if (!logs || !logs.length) {
+      return '<span style="color:var(--site-text-faint);">Henüz log kaydı yok…</span>';
+    }
+    return logs.map(function (ev) {
+      var saat = esc(ev.saat || '');
+      var asama = esc(ev.asama || 'genel');
+      var mesaj = esc(ev.mesaj || '');
+      return '<div style="' + _studioLogLevelStyle(ev.duzey) + ' padding:1px 0;">' +
+        '<span style="color:var(--site-text-faint);">' + saat + '</span> ' +
+        '<strong>[' + asama + ']</strong> ' + mesaj + '</div>';
+    }).join('');
+  }
+
+  window.startStudioJobLogStream = function (jobId) {
+    if (!jobId) return;
+    window.stopStudioJobLogStream(jobId);
+    var tick = function () {
+      window.authFetch('/api/studio/job/' + encodeURIComponent(jobId) + '/logs?limit=150')
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (d) {
+          if (!d || !d.success) return;
+          var box = document.getElementById('studioJobLogPanel');
+          if (!box) return;
+          box.innerHTML = _studioLogHtml(d.logs || []);
+          box.scrollTop = box.scrollHeight;
+        })
+        .catch(function () { });
+    };
+    tick();
+    _studioLogTimers[jobId] = setInterval(tick, 2500);
+  };
+
+  window.stopStudioJobLogStream = function (jobId) {
+    var t = _studioLogTimers[jobId];
+    if (t) { clearInterval(t); delete _studioLogTimers[jobId]; }
+  };
+
+  window.openStudioJobLog = function (jobId) {
+    var holder = document.getElementById('studioJobLogHolder');
+    if (!holder) {
+      var stage = document.getElementById('studioStageArea');
+      if (!stage) return;
+      holder = document.createElement('div');
+      holder.id = 'studioJobLogHolder';
+      stage.appendChild(holder);
+    }
+    holder.innerHTML = _studioLogPanelHtml(jobId);
+    window.startStudioJobLogStream(jobId);
+    setTimeout(function () { window.stopStudioJobLogStream(jobId); }, 8000);
+  };
+
+  window.copyStudioJobLog = function (jobId) {
+    var box = document.getElementById('studioJobLogPanel');
+    if (!box) return;
+    var txt = box.innerText || '';
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).then(function () {
+        var btn = document.getElementById('studioJobLogCopyBtn');
+        if (btn) { btn.textContent = '✅ Kopyalandı'; setTimeout(function () { btn.textContent = '📋 Logu Kopyala'; }, 1800); }
+      }).catch(function () { });
+    }
+  };
+
+  function _studioLogPanelHtml(jobId) {
+    return '<details open style="margin-top:10px; text-align:left; width:100%; max-width:640px; margin-left:auto; margin-right:auto;">' +
+      '<summary style="cursor:pointer; font-size:0.78rem; color:var(--site-accent);">🔍 Ayrıntılı Üretim Logu (sorun analizi)</summary>' +
+      '<div style="display:flex; justify-content:flex-end; margin:6px 0;">' +
+      '<button type="button" id="studioJobLogCopyBtn" class="site-chip-btn" onclick="copyStudioJobLog(\'' + esc(jobId) + '\')">📋 Logu Kopyala</button>' +
+      '</div>' +
+      '<pre id="studioJobLogPanel" style="max-height:220px; overflow:auto; font-size:0.72rem; line-height:1.5; ' +
+      'background:rgba(2,6,23,0.65); border:1px solid var(--site-border); border-radius:8px; padding:8px; ' +
+      'white-space:pre-wrap; word-break:break-word; margin:0;">Yükleniyor…</pre>' +
+      '</details>';
+  }
+
   function _renderVideoPlayer(task, tok) {
     var stage = document.getElementById('studioStageArea');
     var badge = document.getElementById('studioTaskBadge');
@@ -752,8 +843,22 @@
       var motScore = (task.motion_score !== undefined && task.motion_score !== null)
         ? (' · 🌊 Hareket: ' + Number(task.motion_score).toFixed(2) + '/255') : '';
       var engineNote = task.kaynak ? (' · 🤖 ' + esc(task.kaynak)) : '';
+      var resNote = task.resolution ? (' · 📐 ' + esc(task.resolution)) : '';
+      var sesObj = task.audio || {};
+      var sesNote = '';
+      if (sesObj.stream_present === true) {
+        sesNote = ' · 🔊 Ses var';
+      } else if (sesObj.requested === false || sesObj.stream_present === false) {
+        sesNote = ' · 🔇 Ses yok';
+      } else if (ttsObj && ttsObj.ok === false && ttsObj.neden) {
+        sesNote = ' · 🔇 Ses üretilemedi: ' + esc(String(ttsObj.neden).slice(0, 90));
+      }
+      var istekSure = Number(task.sure_sn || task.duration || 0);
+      var sureKisa = (istekSure > 0 && realDur > 0 && (istekSure - realDur) > 1.5)
+        ? (' · ⚠️ İstenen ' + istekSure.toFixed(0) + ' sn')
+        : '';
       var simNote = task.simulasyon ? ' · 2D önizleme (gerçek AI hareket için Gerçek AI Video Üret kullanın)' : '';
-      hud.innerHTML = '✅ <code>' + esc(task.job_id) + '</code>' + esc(durText) + (kb ? ' · ' + esc(kb) : '') + motScore + engineNote + ttsNote + simNote + warnTxt;
+      hud.innerHTML = '✅ <code>' + esc(task.job_id) + '</code>' + esc(durText) + esc(sureKisa) + (kb ? ' · ' + esc(kb) : '') + motScore + engineNote + resNote + ttsNote + sesNote + simNote + warnTxt;
     }
     if (stage) {
       stage.innerHTML =
@@ -763,7 +868,9 @@
         '<a href="' + esc(indirUrl) + '" download="video-' + esc(task.job_id) + '.mp4" class="site-btn site-btn-primary" style="padding:8px 14px; font-size:0.82rem;">⬇️ MP4 İndir</a>' +
         '<button type="button" class="site-btn site-btn-ghost" style="padding:8px 14px; font-size:0.82rem;" onclick="requeueStudioJob(\'' + esc(task.job_id) + '\')">🚀 GPU Yükselt</button>' +
         '<button type="button" class="site-btn site-btn-ghost" style="padding:8px 14px; font-size:0.82rem;" onclick="publishJobToYoutube(\'' + esc(task.job_id) + '\')">📤 YouTube\'a Yükle</button>' +
-        '</div></div>';
+        '<button type="button" class="site-btn site-btn-ghost" style="padding:8px 14px; font-size:0.82rem;" onclick="openStudioJobLog(\'' + esc(task.job_id) + '\')">🔍 Detaylı Log</button>' +
+        '</div>' +
+        '<div id="studioJobLogHolder"></div></div>';
     }
     window.loadVideoHistory();
     window.loadStudioQueue();
@@ -965,7 +1072,9 @@
               '<div id="studioAsyncProgBar" style="height:100%; width:' + Math.max(5, Number(task.progress_pct || 5)) + '%; background:var(--site-accent); transition:width 0.4s ease;"></div>' +
               '</div>' +
               '<div style="font-size:0.74rem; color:var(--site-text-dim);">Bilet: <code>' + esc(task.job_id) + '</code> · Uzun (60–180 sn) videolar arka planda kesintisiz hazırlanır.</div>' +
+              _studioLogPanelHtml(task.job_id) +
               '</div>';
+          window.startStudioJobLogStream(task.job_id);
           }
           window.pollLabJob(task.job_id, function (guncel) {
             var liveTk = token();
@@ -976,8 +1085,10 @@
             if (pMsg && guncel.message) pMsg.textContent = guncel.message;
             if (pBar) pBar.style.width = pct + '%';
             if (guncel.output_url && guncel.status !== 'onizleme_hazir') {
+              window.stopStudioJobLogStream(task.job_id);
               _renderVideoPlayer(guncel, liveTk);
             } else if (guncel.preview_image_url && guncel.status === 'onizleme_hazir') {
+              window.stopStudioJobLogStream(task.job_id);
               _renderPreviewApprove(guncel, i2vModel, liveTk);
             }
           }, function (errMsg) {
@@ -993,7 +1104,9 @@
                   '<button type="button" class="site-btn site-btn-ghost" style="padding:8px 13px; font-size:0.8rem;" onclick="openHfWaterfallPanel()">🔑 Ek HF_TOKEN Ekle</button>' +
                   '</div>'
                 : '';
-              stage.innerHTML = '<div style="text-align:center; padding:16px;"><div style="color:var(--site-danger); font-size:0.86rem;">❌ ' + esc(errMsg) + '</div>' + recoveryBtns + '</div>';
+              stage.innerHTML = '<div style="text-align:center; padding:16px;"><div style="color:var(--site-danger); font-size:0.86rem;">❌ ' + esc(errMsg) + '</div>' + recoveryBtns + _studioLogPanelHtml(task.job_id) + '</div>';
+              window.startStudioJobLogStream(task.job_id);
+              setTimeout(function () { window.stopStudioJobLogStream(task.job_id); }, 5000);
             }
           }, 300);
           return;
@@ -1023,9 +1136,10 @@
             '<div style="display:flex; gap:8px; flex-wrap:wrap; justify-content:center;">' +
             altBtn +
             '<button type="button" class="site-btn site-btn-ghost" style="padding:7px 12px; font-size:0.8rem;" onclick="instantRenderQueuedJob(\'' + esc(task.job_id) + '\')">🎞️ Anında 2D Önizleme (Simülasyon)</button>' +
-            '</div></div>';
+            '</div>' + _studioLogPanelHtml(task.job_id) + '</div>';
         }
         window.loadStudioQueue();
+        window.startStudioJobLogStream(task.job_id);
         window.pollLabJob(task.job_id, function (guncel) {
           var liveTk = token();
           var pct = Math.max(4, Math.min(100, Number(guncel.progress_pct || 4)));
@@ -1038,12 +1152,19 @@
             badge.textContent = (isMacTarget ? '🍎 Mac Render (%' : '⚡ GPU Render (%') + pct + ')';
             badge.className = 'site-badge site-badge-free';
           }
-          if (guncel.output_url && guncel.status !== 'onizleme_hazir') _renderVideoPlayer(guncel, liveTk);
-          else if (guncel.preview_image_url && guncel.status === 'onizleme_hazir') _renderPreviewApprove(guncel, i2vModel, liveTk);
+          if (guncel.output_url && guncel.status !== 'onizleme_hazir') {
+            window.stopStudioJobLogStream(task.job_id);
+            _renderVideoPlayer(guncel, liveTk);
+          } else if (guncel.preview_image_url && guncel.status === 'onizleme_hazir') {
+            window.stopStudioJobLogStream(task.job_id);
+            _renderPreviewApprove(guncel, i2vModel, liveTk);
+          }
         }, function (errMsg) {
           if (badge) { badge.textContent = '❌ Başarısız'; badge.className = 'site-badge site-badge-sim'; }
           if (hud) hud.innerHTML += '<br><span style="color:var(--site-danger);">❌ ' + esc(errMsg) + '</span>';
-          if (stage) stage.innerHTML = '<div style="text-align:center; padding:16px; color:var(--site-danger);">❌ ' + esc(errMsg) + '</div>';
+          if (stage) stage.innerHTML = '<div style="text-align:center; padding:16px; color:var(--site-danger);">❌ ' + esc(errMsg) + '</div>' + _studioLogPanelHtml(task.job_id);
+          window.startStudioJobLogStream(task.job_id);
+          setTimeout(function () { window.stopStudioJobLogStream(task.job_id); }, 5000);
         }, 450);
       })
       .catch(function (err) {
