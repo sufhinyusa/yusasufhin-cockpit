@@ -823,6 +823,24 @@
     if (a) a.textContent = String(d.total_attacks || 0) + (d.critical_high_attacks ? ' (' + d.critical_high_attacks + ' kritik/yüksek)' : '');
     if (b) b.textContent = String(d.blocked_count || 0);
 
+    var sb = document.getElementById('secStorageBadge');
+    if (sb && d.storage) {
+      if (d.storage.r2_configured) {
+        var syncTxt = d.storage.last_sync_ts ? (' · Son yedek: ' + fmtSecTime(d.storage.last_sync_ts)) : '';
+        sb.textContent = 'Cloudflare R2 Kalıcı' + syncTxt;
+        sb.style.color = 'var(--site-accent)';
+        sb.style.borderColor = 'var(--site-accent)';
+      } else if (d.storage.persistent) {
+        sb.textContent = 'Yerel Kalıcı Disk';
+        sb.style.color = 'var(--site-text-dim)';
+        sb.style.borderColor = '';
+      } else {
+        sb.textContent = 'Geçici Disk (R2 bağlı değil)';
+        sb.style.color = '#fbbf24';
+        sb.style.borderColor = 'rgba(251,191,36,0.45)';
+      }
+    }
+
     var bd = document.getElementById('secBreakdownWrap');
     if (bd) {
       var arr = Array.isArray(d.attack_breakdown) ? d.attack_breakdown : [];

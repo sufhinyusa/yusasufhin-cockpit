@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import os
 import re
 import sqlite3
 import threading
@@ -21,6 +22,9 @@ from urllib.parse import parse_qsl, urlencode
 logger = logging.getLogger("yusasufhin.security_log")
 
 _MAKS_KAYIT = 50_000
+R2_SECURITY_DB_KEY = "state/security_access.db"
+_R2_MIN_SYNC_INTERVAL_SEC = 180.0
+_SQLITE_MAGIC = b"SQLite format 3\x00"
 _GIZLI_PARAM_ADLARI = frozenset({
     "token", "access_token", "code", "key", "api_key", "secret", "password", "pin", "auth", "jwt",
 })
@@ -109,16 +113,168 @@ def siniflandir_istek(
 
 
 class SecurityAccessLog:
-    """SQLite WAL tabanlı, thread-safe, kalıcı IP ziyaret ve saldırı izleme deposu."""
+    """SQLite WAL tabanlı, thread-safe, isteğe bağlı Cloudflare R2 kalıcı IP/saldırı deposu."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, r2_sync: bool = True) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._write_count = 0
         self._blocked_cache: Dict[str, Tuple[str, float]] = {}
+        self._r2_sync_enabled = bool(r2_sync)
+        self._r2_lock = threading.Lock()
+        self._r2_cond = threading.Condition(self._r2_lock)
+        self._r2_in_flight = False
+        self._r2_dirty = False
+        self._r2_last_sync_ts = 0.0
+        self._r2_restored = False
+        self._sync_from_r2_if_missing()
         self._init_db()
         self._refresh_block_cache()
+
+    def _r2_mod(self):
+        if not self._r2_sync_enabled:
+            return None
+        try:
+            import cloud_storage
+            if cloud_storage.is_configured():
+                return cloud_storage
+        except Exception:
+            return None
+        return None
+
+    def _gecerli_sqlite_dosyasi_mi(self, yol: Path) -> bool:
+        try:
+            if not yol.is_file() or yol.stat().st_size < 100:
+                return False
+            with yol.open("rb") as fh:
+                if fh.read(len(_SQLITE_MAGIC)) != _SQLITE_MAGIC:
+                    return False
+            conn = sqlite3.connect(str(yol), timeout=3.0)
+            try:
+                row = conn.execute("PRAGMA quick_check").fetchone()
+                return bool(row and str(row[0]).lower() == "ok")
+            finally:
+                conn.close()
+        except Exception:
+            return False
+
+    def _sync_from_r2_if_missing(self) -> None:
+        """Yerel veritabanı yoksa Cloudflare R2'den son yedekli anlık görüntüyü geri yükler."""
+        if self.db_path.is_file():
+            return
+        cs = self._r2_mod()
+        if cs is None:
+            return
+        try:
+            if not cs.ensure_local(self.db_path, key=R2_SECURITY_DB_KEY):
+                return
+            if not self._gecerli_sqlite_dosyasi_mi(self.db_path):
+                logger.warning("[R2] İndirilen güvenlik veritabanı geçersiz; temiz tablo oluşturulacak.")
+                self.db_path.unlink(missing_ok=True)
+                return
+            try:
+                os.chmod(self.db_path, 0o600)
+            except OSError:
+                pass
+            self._r2_restored = True
+            self._r2_last_sync_ts = time.time()
+            logger.info("[R2] Güvenlik ve IP veritabanı Cloudflare R2'den geri yüklendi.")
+        except Exception as exc:
+            logger.warning("[R2] Güvenlik veritabanı geri yüklenemedi: %s", exc)
+            self.db_path.unlink(missing_ok=True)
+
+    def _snapshot_ve_yukle(self) -> bool:
+        """SQLite Online Backup API ile tutarlı tek-dosya anlık görüntü alıp R2'ye yükler."""
+        cs = self._r2_mod()
+        if cs is None:
+            return False
+        snap_path = self.db_path.with_name(f".{self.db_path.name}.{time.time_ns()}.r2snap")
+        try:
+            # SQLite WAL + Online Backup API eşzamanlı okuma/yazmayı kilit olmadan destekler;
+            # self._lock tutulmadığı için HTTP istekleri ve ip_engelli_mi hiç bekletilmez.
+            src = self._connect()
+            dst = sqlite3.connect(str(snap_path), timeout=5.0)
+            try:
+                src.backup(dst, pages=250, sleep=0.01)
+            finally:
+                dst.close()
+                src.close()
+            ok = bool(
+                cs.put_file(
+                    snap_path,
+                    key=R2_SECURITY_DB_KEY,
+                    content_type="application/x-sqlite3",
+                )
+            )
+            if ok:
+                with self._r2_lock:
+                    self._r2_last_sync_ts = time.time()
+            return ok
+        except Exception as exc:
+            logger.warning("[R2] Güvenlik veritabanı yedekleme hatası: %s", exc)
+            return False
+        finally:
+            snap_path.unlink(missing_ok=True)
+
+    def r2_yedekle(self, *, force: bool = False, async_mode: bool = True) -> bool:
+        """Veritabanını Cloudflare R2'ye yedekler (async_mode=True iken HTTP isteğini bloklamaz)."""
+        if self._r2_mod() is None:
+            return False
+        now = time.time()
+        with self._r2_cond:
+            if not force and (now - self._r2_last_sync_ts) < _R2_MIN_SYNC_INTERVAL_SEC:
+                return False
+            if self._r2_in_flight:
+                if not async_mode:
+                    bitis = time.monotonic() + 15.0
+                    while self._r2_in_flight:
+                        kalan = bitis - time.monotonic()
+                        if kalan <= 0:
+                            return False
+                        self._r2_cond.wait(timeout=kalan)
+                else:
+                    if force:
+                        self._r2_dirty = True
+                    return False
+            self._r2_in_flight = True
+            self._r2_dirty = False
+
+        def _calistir() -> bool:
+            son_sonuc = False
+            try:
+                while True:
+                    son_sonuc = self._snapshot_ve_yukle()
+                    with self._r2_cond:
+                        if self._r2_dirty:
+                            self._r2_dirty = False
+                            continue
+                        self._r2_in_flight = False
+                        self._r2_cond.notify_all()
+                        break
+            except Exception:
+                with self._r2_cond:
+                    self._r2_in_flight = False
+                    self._r2_cond.notify_all()
+            return son_sonuc
+
+        if not async_mode:
+            return _calistir()
+        threading.Thread(target=_calistir, name="sec-r2-sync", daemon=True).start()
+        return True
+
+    def r2_durumu(self) -> Dict[str, Any]:
+        """Veritabanı kalıcılık durumunu (Cloudflare R2 vs geçici disk) dürüstçe döner."""
+        r2_ok = self._r2_mod() is not None
+        is_render = bool(os.environ.get("RENDER") or os.environ.get("RENDER_SERVICE_ID"))
+        return {
+            "backend": "cloudflare_r2" if r2_ok else "local_disk",
+            "persistent": bool(r2_ok or not is_render),
+            "r2_configured": r2_ok,
+            "restored_from_r2": bool(self._r2_restored),
+            "last_sync_ts": float(self._r2_last_sync_ts),
+            "object_key": R2_SECURITY_DB_KEY if r2_ok else "",
+        }
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
@@ -232,6 +388,7 @@ class SecurityAccessLog:
                     (temiz_ip, temiz_neden, simdi, bitis, yapan),
                 )
             self._blocked_cache[temiz_ip] = (temiz_neden, bitis)
+        self.r2_yedekle(force=True)
         return {"ip": temiz_ip, "reason": temiz_neden, "expires_at": bitis, "blocked_by": yapan}
 
     def ip_engeli_kaldir(self, ip: str) -> bool:
@@ -241,7 +398,10 @@ class SecurityAccessLog:
             self._blocked_cache.pop(temiz_ip, None)
             with self._connect() as conn:
                 cur = conn.execute("DELETE FROM blocked_ips WHERE ip = ?", (temiz_ip,))
-                return cur.rowcount > 0
+                kaldirildi = cur.rowcount > 0
+        if kaldirildi:
+            self.r2_yedekle(force=True)
+        return kaldirildi
 
     def kaydet(
         self,
@@ -295,6 +455,8 @@ class SecurityAccessLog:
             except sqlite3.Error as exc:
                 logger.debug("Güvenlik erişim kaydı yazılamadı: %s", exc)
                 return None
+
+        self.r2_yedekle(force=(severity in ("critical", "high")))
 
         return {
             "ts": simdi,
@@ -365,6 +527,7 @@ class SecurityAccessLog:
             "total_attacks": toplam_saldiri,
             "critical_high_attacks": kritik_yuksek,
             "blocked_count": len(engelli_satirlar),
+            "storage": self.r2_durumu(),
             "attack_breakdown": dagilim,
             "top_ips": [
                 {

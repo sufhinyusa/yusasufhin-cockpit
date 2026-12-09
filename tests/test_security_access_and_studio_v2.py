@@ -125,3 +125,72 @@ def test_03_openshorts_openmontage_ve_studio_v2_uclari(tmp_path: Path, monkeypat
         headers={"Authorization": f"Bearer {token}"},
     )
     assert r_plan.status_code == 200 and len(r_plan.json()["plan"]["scenes"]) == 4
+
+
+def test_04_r2_snapshot_yedekleme_ve_geri_yukleme(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SQLite Online Backup API ile R2'ye tutarlı anlık görüntü yüklenir ve yeni konteynerde geri yüklenir."""
+    import cloud_storage
+
+    r2_depo: dict[str, bytes] = {}
+
+    monkeypatch.setattr(cloud_storage, "is_configured", lambda: True)
+
+    def sahte_put(local_path: Path, key: str | None = None, content_type: str = "application/octet-stream") -> bool:
+        r2_depo[str(key)] = Path(local_path).read_bytes()
+        return True
+
+    def sahte_ensure(local_path: Path, key: str | None = None) -> bool:
+        if Path(local_path).is_file():
+            return True
+        veri = r2_depo.get(str(key))
+        if not veri:
+            return False
+        Path(local_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(local_path).write_bytes(veri)
+        return True
+
+    monkeypatch.setattr(cloud_storage, "put_file", sahte_put)
+    monkeypatch.setattr(cloud_storage, "ensure_local", sahte_ensure)
+
+    # 1. Konteyner: olay kaydet + IP engelle + senkron R2 yedeği al
+    db1 = tmp_path / "c1" / "security_access.db"
+    sec1 = SecurityAccessLog(db1)
+    sec1.kaydet(ip="198.51.100.77", method="GET", path="/.env", status_code=404, user_agent="sqlmap")
+    sec1.ip_engelle("198.51.100.77", reason="R2 kalıcılık testi", hours=48)
+    assert sec1.r2_yedekle(force=True, async_mode=False) is True
+    assert "state/security_access.db" in r2_depo
+    assert r2_depo["state/security_access.db"].startswith(b"SQLite format 3\x00")
+    # Piknik prensibi: geçici .r2snap dosyası bırakılmamalı
+    assert list((tmp_path / "c1").glob("*.r2snap")) == []
+
+    # 2. Yeni (temiz) konteyner: disk boş, R2'den otomatik geri yüklenmeli
+    db2 = tmp_path / "c2" / "security_access.db"
+    sec2 = SecurityAccessLog(db2)
+    engelli, neden = sec2.ip_engelli_mi("198.51.100.77")
+    assert engelli is True and "R2 kalıcılık" in neden
+    ozet = sec2.ozet_getir(saat=24)
+    assert ozet["total_attacks"] >= 1
+    assert ozet["storage"]["r2_configured"] is True
+    assert ozet["storage"]["restored_from_r2"] is True
+    assert ozet["storage"]["persistent"] is True
+
+
+def test_05_r2_bozuk_indirme_guvenli_kurtarma(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R2'den bozuk/SQLite-olmayan dosya gelirse çökmez, temiz veritabanı başlatır."""
+    import cloud_storage
+
+    monkeypatch.setattr(cloud_storage, "is_configured", lambda: True)
+
+    def sahte_bozuk_ensure(local_path: Path, key: str | None = None) -> bool:
+        Path(local_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(local_path).write_bytes(b"NOT_A_VALID_SQLITE_FILE_1234567890" * 10)
+        return True
+
+    monkeypatch.setattr(cloud_storage, "ensure_local", sahte_bozuk_ensure)
+    monkeypatch.setattr(cloud_storage, "put_file", lambda *a, **kw: True)
+
+    db_path = tmp_path / "corrupt_recovery" / "security_access.db"
+    sec = SecurityAccessLog(db_path)
+    assert sec.r2_durumu()["restored_from_r2"] is False
+    ozet = sec.ozet_getir(saat=24)
+    assert ozet["total_requests"] == 0
