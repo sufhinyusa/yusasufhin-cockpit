@@ -12,7 +12,6 @@ jobs:
     steps:
       - name: Ping yusasufhin.com Cockpit
         run: |
-          echo "Pinging production endpoints..."
-          curl -s -f -m 15 "https://yusasufhin-cockpit.onrender.com/api/auth/public_info" || true
-          curl -s -f -m 15 "https://yusasufhin.com/api/auth/public_info" || true
+          echo "Pinging lightweight /ping endpoint..."
+          curl -s -f -m 15 "https://yusasufhin.com/ping" || true
           echo "Ping complete."

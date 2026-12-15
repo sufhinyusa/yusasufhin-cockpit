@@ -8,10 +8,12 @@ kalıcı tutar; şüpheli/saldırgan IP'leri tek tıkla engelleme ve kaldırma s
 
 from __future__ import annotations
 
+import gzip
 import ipaddress
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import threading
 import time
@@ -23,8 +25,21 @@ logger = logging.getLogger("yusasufhin.security_log")
 
 _MAKS_KAYIT = 50_000
 R2_SECURITY_DB_KEY = "state/security_access.db"
-_R2_MIN_SYNC_INTERVAL_SEC = 180.0
+R2_SECURITY_DB_GZ_KEY = "state/security_access.db.gz"
+
+
+def _r2_min_sync_interval_sec() -> float:
+    raw = os.environ.get("SECURITY_R2_SYNC_INTERVAL_SEC", "1800")
+    try:
+        return max(60.0, float(raw))
+    except (TypeError, ValueError):
+        return 1800.0
+
+
+_R2_MIN_SYNC_INTERVAL_SEC = _r2_min_sync_interval_sec()
 _SQLITE_MAGIC = b"SQLite format 3\x00"
+_GZIP_MAGIC = b"\x1f\x8b"
+_MAX_RESTORE_BYTES = 128 * 1024 * 1024
 _GIZLI_PARAM_ADLARI = frozenset({
     "token", "access_token", "code", "key", "api_key", "secret", "password", "pin", "auth", "jwt",
 })
@@ -127,6 +142,7 @@ class SecurityAccessLog:
         self._r2_in_flight = False
         self._r2_dirty = False
         self._r2_last_sync_ts = 0.0
+        self._r2_last_attempt_ts = 0.0
         self._r2_restored = False
         self._sync_from_r2_if_missing()
         self._init_db()
@@ -159,6 +175,32 @@ class SecurityAccessLog:
         except Exception:
             return False
 
+    def _decompress_gz_to_db(self, gz_path: Path) -> bool:
+        """Gzip sıkıştırmalı R2 yedeğini güvenli boyut sınırıyla veritabanına açar."""
+        try:
+            with gz_path.open("rb") as raw_fh:
+                if raw_fh.read(len(_GZIP_MAGIC)) != _GZIP_MAGIC:
+                    return False
+            tmp_db = self.db_path.with_name(f".{self.db_path.name}.r2gunzip")
+            toplam = 0
+            try:
+                with gzip.open(gz_path, "rb") as src_fh, tmp_db.open("wb") as dst_fh:
+                    while True:
+                        parca = src_fh.read(64 * 1024)
+                        if not parca:
+                            break
+                        toplam += len(parca)
+                        if toplam > _MAX_RESTORE_BYTES:
+                            raise ValueError("Gzip yedek boyut sınırı aşıldı")
+                        dst_fh.write(parca)
+                os.replace(tmp_db, self.db_path)
+                return self.db_path.is_file()
+            except Exception:
+                tmp_db.unlink(missing_ok=True)
+                return False
+        except Exception:
+            return False
+
     def _sync_from_r2_if_missing(self) -> None:
         """Yerel veritabanı yoksa Cloudflare R2'den son yedekli anlık görüntüyü geri yükler."""
         if self.db_path.is_file():
@@ -166,8 +208,15 @@ class SecurityAccessLog:
         cs = self._r2_mod()
         if cs is None:
             return
+        gz_tmp = self.db_path.with_name(f".{self.db_path.name}.r2restore.gz")
         try:
-            if not cs.ensure_local(self.db_path, key=R2_SECURITY_DB_KEY):
+            indirildi = False
+            if cs.ensure_local(gz_tmp, key=R2_SECURITY_DB_GZ_KEY):
+                indirildi = self._decompress_gz_to_db(gz_tmp)
+            if not indirildi:
+                # Geriye dönük uyumluluk: eski sıkıştırılmamış R2 anahtarını dene
+                indirildi = bool(cs.ensure_local(self.db_path, key=R2_SECURITY_DB_KEY))
+            if not indirildi:
                 return
             if not self._gecerli_sqlite_dosyasi_mi(self.db_path):
                 logger.warning("[R2] İndirilen güvenlik veritabanı geçersiz; temiz tablo oluşturulacak.")
@@ -179,17 +228,22 @@ class SecurityAccessLog:
                 pass
             self._r2_restored = True
             self._r2_last_sync_ts = time.time()
+            self._r2_last_attempt_ts = self._r2_last_sync_ts
             logger.info("[R2] Güvenlik ve IP veritabanı Cloudflare R2'den geri yüklendi.")
         except Exception as exc:
             logger.warning("[R2] Güvenlik veritabanı geri yüklenemedi: %s", exc)
             self.db_path.unlink(missing_ok=True)
+        finally:
+            gz_tmp.unlink(missing_ok=True)
 
     def _snapshot_ve_yukle(self) -> bool:
-        """SQLite Online Backup API ile tutarlı tek-dosya anlık görüntü alıp R2'ye yükler."""
+        """SQLite Online Backup API ile tutarlı anlık görüntü alıp gzip sıkıştırmalı R2'ye yükler."""
         cs = self._r2_mod()
         if cs is None:
             return False
-        snap_path = self.db_path.with_name(f".{self.db_path.name}.{time.time_ns()}.r2snap")
+        ts_ns = time.time_ns()
+        snap_path = self.db_path.with_name(f".{self.db_path.name}.{ts_ns}.r2snap")
+        snap_gz_path = self.db_path.with_name(f".{self.db_path.name}.{ts_ns}.r2snap.gz")
         try:
             # SQLite WAL + Online Backup API eşzamanlı okuma/yazmayı kilit olmadan destekler;
             # self._lock tutulmadığı için HTTP istekleri ve ip_engelli_mi hiç bekletilmez.
@@ -200,11 +254,13 @@ class SecurityAccessLog:
             finally:
                 dst.close()
                 src.close()
+            with snap_path.open("rb") as in_fh, gzip.open(snap_gz_path, "wb", compresslevel=6) as gz_fh:
+                shutil.copyfileobj(in_fh, gz_fh, length=64 * 1024)
             ok = bool(
                 cs.put_file(
-                    snap_path,
-                    key=R2_SECURITY_DB_KEY,
-                    content_type="application/x-sqlite3",
+                    snap_gz_path,
+                    key=R2_SECURITY_DB_GZ_KEY,
+                    content_type="application/gzip",
                 )
             )
             if ok:
@@ -216,6 +272,7 @@ class SecurityAccessLog:
             return False
         finally:
             snap_path.unlink(missing_ok=True)
+            snap_gz_path.unlink(missing_ok=True)
 
     def r2_yedekle(self, *, force: bool = False, async_mode: bool = True) -> bool:
         """Veritabanını Cloudflare R2'ye yedekler (async_mode=True iken HTTP isteğini bloklamaz)."""
@@ -223,7 +280,8 @@ class SecurityAccessLog:
             return False
         now = time.time()
         with self._r2_cond:
-            if not force and (now - self._r2_last_sync_ts) < _R2_MIN_SYNC_INTERVAL_SEC:
+            son_deneme = max(self._r2_last_sync_ts, self._r2_last_attempt_ts)
+            if not force and (now - son_deneme) < _R2_MIN_SYNC_INTERVAL_SEC:
                 return False
             if self._r2_in_flight:
                 if not async_mode:
@@ -239,6 +297,7 @@ class SecurityAccessLog:
                     return False
             self._r2_in_flight = True
             self._r2_dirty = False
+            self._r2_last_attempt_ts = now
 
         def _calistir() -> bool:
             son_sonuc = False
@@ -456,7 +515,8 @@ class SecurityAccessLog:
                 logger.debug("Güvenlik erişim kaydı yazılamadı: %s", exc)
                 return None
 
-        self.r2_yedekle(force=(severity in ("critical", "high")))
+        # Bot/saldırı taramalarında force=True fırtınasını önle: yalnızca aralıklı eşzamanlama
+        self.r2_yedekle(force=False)
 
         return {
             "ts": simdi,

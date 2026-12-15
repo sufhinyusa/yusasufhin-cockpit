@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import gzip
 import sys
 from pathlib import Path
 
@@ -152,16 +153,18 @@ def test_04_r2_snapshot_yedekleme_ve_geri_yukleme(tmp_path: Path, monkeypatch: p
     monkeypatch.setattr(cloud_storage, "put_file", sahte_put)
     monkeypatch.setattr(cloud_storage, "ensure_local", sahte_ensure)
 
-    # 1. Konteyner: olay kaydet + IP engelle + senkron R2 yedeği al
+    # 1. Konteyner: olay kaydet + IP engelle + senkron R2 yedeği al (gzip sıkıştırmalı)
     db1 = tmp_path / "c1" / "security_access.db"
     sec1 = SecurityAccessLog(db1)
     sec1.kaydet(ip="198.51.100.77", method="GET", path="/.env", status_code=404, user_agent="sqlmap")
     sec1.ip_engelle("198.51.100.77", reason="R2 kalıcılık testi", hours=48)
     assert sec1.r2_yedekle(force=True, async_mode=False) is True
-    assert "state/security_access.db" in r2_depo
-    assert r2_depo["state/security_access.db"].startswith(b"SQLite format 3\x00")
-    # Piknik prensibi: geçici .r2snap dosyası bırakılmamalı
-    assert list((tmp_path / "c1").glob("*.r2snap")) == []
+    assert "state/security_access.db.gz" in r2_depo
+    ham = gzip.decompress(r2_depo["state/security_access.db.gz"])
+    assert ham.startswith(b"SQLite format 3\x00")
+    assert len(r2_depo["state/security_access.db.gz"]) < len(ham)
+    # Piknik prensibi: geçici .r2snap / .r2snap.gz dosyası bırakılmamalı
+    assert list((tmp_path / "c1").glob("*.r2snap*")) == []
 
     # 2. Yeni (temiz) konteyner: disk boş, R2'den otomatik geri yüklenmeli
     db2 = tmp_path / "c2" / "security_access.db"
@@ -194,3 +197,120 @@ def test_05_r2_bozuk_indirme_guvenli_kurtarma(tmp_path: Path, monkeypatch: pytes
     assert sec.r2_durumu()["restored_from_r2"] is False
     ozet = sec.ozet_getir(saat=24)
     assert ozet["total_requests"] == 0
+
+
+def test_06_r2_bot_firtinasi_force_yukleme_yapmaz(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Arka arkaya gelen critical/high bot taramaları R2'ye yükleme fırtınası başlatmamalı."""
+    import cloud_storage
+
+    sayac = {"put": 0}
+    monkeypatch.setattr(cloud_storage, "is_configured", lambda: True)
+    monkeypatch.setattr(cloud_storage, "ensure_local", lambda *a, **kw: False)
+
+    def sahte_put(local_path: Path, key: str | None = None, content_type: str = "") -> bool:
+        sayac["put"] += 1
+        return True
+
+    monkeypatch.setattr(cloud_storage, "put_file", sahte_put)
+
+    sec = SecurityAccessLog(tmp_path / "storm.db")
+    # İlk senkron yedek alındığını varsay (mevcut konteyner çalışıyor)
+    sec._r2_last_sync_ts = 10**12
+    sec._r2_last_attempt_ts = 10**12
+
+    for i in range(25):
+        sec.kaydet(
+            ip=f"198.51.100.{i + 1}",
+            method="GET",
+            path="/.env" if i % 2 == 0 else "/../../etc/passwd",
+            status_code=404,
+            user_agent="sqlmap/1.8",
+        )
+    assert sayac["put"] == 0
+
+
+def test_07_r2_eski_sikistirilmamis_yedekten_geriye_donuk_kurtarma(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R2'de yalnızca eski sıkıştırılmamış `state/security_access.db` varsa sorunsuz geri yüklenir."""
+    import sqlite3
+    import cloud_storage
+
+    kaynak_db = tmp_path / "legacy_src.db"
+    sec_src = SecurityAccessLog(kaynak_db, r2_sync=False)
+    sec_src.ip_engelle("198.51.100.99", reason="Eski yedek testi", hours=24)
+    # Eski R2 anlık görüntüsü SQLite backup ile tek dosyaydı; WAL'i tek dosyaya aktar
+    snap_legacy = tmp_path / "legacy_snap.db"
+    with sqlite3.connect(str(kaynak_db)) as s_conn, sqlite3.connect(str(snap_legacy)) as d_conn:
+        s_conn.backup(d_conn)
+    eski_ham = snap_legacy.read_bytes()
+
+    monkeypatch.setattr(cloud_storage, "is_configured", lambda: True)
+    monkeypatch.setattr(cloud_storage, "put_file", lambda *a, **kw: True)
+
+    def sahte_ensure(local_path: Path, key: str | None = None) -> bool:
+        if key == "state/security_access.db":
+            Path(local_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(local_path).write_bytes(eski_ham)
+            return True
+        return False
+
+    monkeypatch.setattr(cloud_storage, "ensure_local", sahte_ensure)
+
+    hedef_db = tmp_path / "legacy_dst" / "security_access.db"
+    sec_dst = SecurityAccessLog(hedef_db)
+    assert sec_dst.r2_durumu()["restored_from_r2"] is True
+    assert sec_dst.ip_engelli_mi("198.51.100.99")[0] is True
+
+
+def test_08_media_r2_presigned_redirect_ve_gzip_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R2 etkinken /api/media/file 302 imzalı URL'ye devreder; statik varlıklar gzip+CDN cache alır."""
+    import cloud_storage
+
+    monkeypatch.setenv("R2_ENDPOINT_URL", "https://abc123.r2.cloudflarestorage.com")
+    monkeypatch.setenv("R2_BUCKET", "yusasufhin-media")
+    monkeypatch.setenv("R2_ACCESS_KEY_ID", "test_ak")
+    monkeypatch.setenv("R2_SECRET_ACCESS_KEY", "test_sk")
+
+    signed = cloud_storage.presigned_url(
+        "media/demo video.mp4",
+        method="GET",
+        expires_sec=600,
+        response_content_disposition='attachment; filename="demo video.mp4"',
+        response_content_type="video/mp4",
+    )
+    assert signed is not None
+    assert signed.startswith("https://abc123.r2.cloudflarestorage.com/yusasufhin-media/media/demo%20video.mp4?")
+    assert "X-Amz-Algorithm=AWS4-HMAC-SHA256" in signed
+    assert "X-Amz-Expires=600" in signed
+    assert "X-Amz-Signature=" in signed
+    assert "response-content-disposition=" in signed
+
+    monkeypatch.setattr(cockpit_main, "DATA_DIR", tmp_path)
+    cockpit_main._SECURITY_LOG_CACHE["dir"] = ""
+    cockpit_main._SECURITY_LOG_CACHE["inst"] = None
+    monkeypatch.setattr(cloud_storage, "object_exists", lambda key: key == "media/test_offload.png")
+    monkeypatch.setattr(cloud_storage, "put_file", lambda *a, **kw: True)
+    monkeypatch.setattr(cloud_storage, "ensure_local", lambda *a, **kw: False)
+
+    token = cockpit_main.create_session(user="Kurucu", prefix="tok", username="owner", role="admin", is_owner=True)
+    headers = {"Authorization": f"Bearer {token}"}
+    client = TestClient(cockpit_main.app)
+
+    # 1. R2 medya devri: 302 Redirect + 0 bayt Render egress
+    r_media = client.get("/api/media/file?path=test_offload.png&download=1", headers=headers, follow_redirects=False)
+    assert r_media.status_code == 302
+    assert r_media.headers.get("x-media-offload") == "cloudflare-r2"
+    loc = r_media.headers.get("location", "")
+    assert "r2.cloudflarestorage.com/yusasufhin-media/media/test_offload.png" in loc
+    assert "X-Amz-Signature=" in loc
+
+    # 2. Statik JS: sürümlü (?v=34) 7 gün cache + gzip sıkıştırma
+    r_js = client.get("/lab.js?v=34", headers={"Accept-Encoding": "gzip"})
+    assert r_js.status_code == 200
+    assert "max-age=604800" in (r_js.headers.get("cache-control") or "")
+    assert r_js.headers.get("content-encoding") == "gzip"
+    assert "https:" in (r_js.headers.get("content-security-policy") or "")
+
+    # 3. Service Worker asla uzun önbelleğe alınmamalı
+    r_sw = client.get("/sw.js")
+    assert r_sw.status_code == 200
+    assert "no-cache" in (r_sw.headers.get("cache-control") or "")

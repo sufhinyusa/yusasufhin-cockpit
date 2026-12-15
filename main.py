@@ -25,7 +25,8 @@ from typing import Dict, Any, Optional, List, Tuple, Callable
 
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect, HTTPException, Depends, Header, Query, File, UploadFile, Form
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
@@ -73,6 +74,23 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Worker-Key", "X-Fabrika-Bridge-Secret"],
 )
+
+
+class _SafeGZipMiddleware(GZipMiddleware):
+    """HTML/CSS/JS/JSON yanıtlarını sıkıştırır; medya akış ve Range yollarını atlar."""
+
+    _ATLA_ONEKLER = ("/api/media/file", "/api/worker/input/", "/api/worker/ref-audio/", "/static/media/")
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http":
+            path = str(scope.get("path") or "")
+            if path.startswith(self._ATLA_ONEKLER):
+                await self.app(scope, receive, send)
+                return
+        await super().__call__(scope, receive, send)
+
+
+app.add_middleware(_SafeGZipMiddleware, minimum_size=1024, compresslevel=6)
 
 _REQ_COUNT = 0
 _SECURITY_LOG_CACHE: Dict[str, Any] = {"dir": "", "inst": None}
@@ -165,7 +183,7 @@ async def add_security_headers(request: Request, call_next):
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
         "font-src 'self' https://fonts.gstatic.com; "
         "img-src 'self' data: https:; "
-        "media-src 'self' blob:; "
+        "media-src 'self' blob: https:; "
         "connect-src 'self' wss: https:;"
     )
     return response
@@ -182,6 +200,21 @@ async def ping_health():
     """UptimeRobot ve harici 7/24 uyanık tutma servisleri için ultra-hafif ping."""
     return JSONResponse(content={"status": "ok", "service": "yusasufhin-cockpit", "live": True})
 
+_NO_CACHE = {"Cache-Control": "no-cache, must-revalidate"}
+_HTML_CACHE = {"Cache-Control": "public, no-cache, must-revalidate"}
+_LONG_META_CACHE = {"Cache-Control": "public, max-age=86400"}
+
+
+def _asset_cache_headers(request: Request) -> Dict[str, str]:
+    """Sürümlü (?v=...) JS/CSS dosyalarını Cloudflare CDN + tarayıcıda 7 gün önbellekler.
+
+    Sürüm parametresi olmayan ham isteklerde ETag/304 doğrulamalı `no-cache` döner.
+    """
+    if request.query_params.get("v"):
+        return {"Cache-Control": "public, max-age=604800, stale-while-revalidate=86400"}
+    return _HTML_CACHE
+
+
 @app.api_route("/robots.txt", methods=["GET", "HEAD"])
 async def get_robots_txt():
     body = (
@@ -195,7 +228,7 @@ async def get_robots_txt():
         "Disallow: /api/\n"
         "Sitemap: https://yusasufhin.com/sitemap.xml\n"
     )
-    return Response(content=body, media_type="text/plain; charset=utf-8")
+    return Response(content=body, media_type="text/plain; charset=utf-8", headers=_LONG_META_CACHE)
 
 @app.api_route("/sitemap.xml", methods=["GET", "HEAD"])
 async def get_sitemap_xml():
@@ -205,17 +238,16 @@ async def get_sitemap_xml():
         '  <url><loc>https://yusasufhin.com/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url>\n'
         '</urlset>\n'
     )
-    return Response(content=body, media_type="application/xml; charset=utf-8")
+    return Response(content=body, media_type="application/xml; charset=utf-8", headers=_LONG_META_CACHE)
+
 
 @app.api_route("/", methods=["GET", "HEAD"])
 async def root_index():
-    return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache, must-revalidate"})
+    return FileResponse(STATIC_DIR / "index.html", headers=_HTML_CACHE)
 
 @app.api_route("/index.html", methods=["GET", "HEAD"])
 async def index_html():
-    return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache, must-revalidate"})
-
-_NO_CACHE = {"Cache-Control": "no-cache, must-revalidate"}
+    return FileResponse(STATIC_DIR / "index.html", headers=_HTML_CACHE)
 
 @app.api_route("/panel", methods=["GET", "HEAD"])
 @app.api_route("/admin", methods=["GET", "HEAD"])
@@ -223,60 +255,60 @@ _NO_CACHE = {"Cache-Control": "no-cache, must-revalidate"}
 @app.api_route("/lab", methods=["GET", "HEAD"])
 @app.api_route("/lab.html", methods=["GET", "HEAD"])
 async def lab_page():
-    return FileResponse(STATIC_DIR / "lab.html", headers=_NO_CACHE)
+    return FileResponse(STATIC_DIR / "lab.html", headers=_HTML_CACHE)
 
 @app.api_route("/fabrika", methods=["GET", "HEAD"])
 @app.api_route("/fabrika.html", methods=["GET", "HEAD"])
 async def fabrika_page():
-    return FileResponse(STATIC_DIR / "fabrika.html", headers=_NO_CACHE)
+    return FileResponse(STATIC_DIR / "fabrika.html", headers=_HTML_CACHE)
 
 @app.api_route("/manifest.json", methods=["GET", "HEAD"])
 async def get_manifest():
-    return FileResponse(STATIC_DIR / "manifest.json", media_type="application/manifest+json")
+    return FileResponse(STATIC_DIR / "manifest.json", media_type="application/manifest+json", headers=_LONG_META_CACHE)
 
 @app.api_route("/sw.js", methods=["GET", "HEAD"])
 async def get_sw():
     return FileResponse(STATIC_DIR / "sw.js", media_type="application/javascript", headers=_NO_CACHE)
 
 @app.api_route("/site.css", methods=["GET", "HEAD"])
-async def get_site_css():
-    return FileResponse(STATIC_DIR / "site.css", media_type="text/css", headers=_NO_CACHE)
+async def get_site_css(request: Request):
+    return FileResponse(STATIC_DIR / "site.css", media_type="text/css", headers=_asset_cache_headers(request))
 
 @app.api_route("/styles.css", methods=["GET", "HEAD"])
-async def get_styles_css():
-    return FileResponse(STATIC_DIR / "styles.css", media_type="text/css", headers=_NO_CACHE)
+async def get_styles_css(request: Request):
+    return FileResponse(STATIC_DIR / "styles.css", media_type="text/css", headers=_asset_cache_headers(request))
 
 @app.api_route("/fabrika_desktop.css", methods=["GET", "HEAD"])
-async def get_fabrika_desktop_css():
-    return FileResponse(STATIC_DIR / "fabrika_desktop.css", media_type="text/css", headers=_NO_CACHE)
+async def get_fabrika_desktop_css(request: Request):
+    return FileResponse(STATIC_DIR / "fabrika_desktop.css", media_type="text/css", headers=_asset_cache_headers(request))
 
 @app.api_route("/site.js", methods=["GET", "HEAD"])
-async def get_site_js():
-    return FileResponse(STATIC_DIR / "site.js", media_type="application/javascript", headers=_NO_CACHE)
+async def get_site_js(request: Request):
+    return FileResponse(STATIC_DIR / "site.js", media_type="application/javascript", headers=_asset_cache_headers(request))
 
 @app.api_route("/app.js", methods=["GET", "HEAD"])
-async def get_app_js():
-    return FileResponse(STATIC_DIR / "app.js", media_type="application/javascript", headers=_NO_CACHE)
+async def get_app_js(request: Request):
+    return FileResponse(STATIC_DIR / "app.js", media_type="application/javascript", headers=_asset_cache_headers(request))
 
 @app.api_route("/fabrika_desktop.js", methods=["GET", "HEAD"])
-async def get_fabrika_desktop_js():
-    return FileResponse(STATIC_DIR / "fabrika_desktop.js", media_type="application/javascript", headers=_NO_CACHE)
+async def get_fabrika_desktop_js(request: Request):
+    return FileResponse(STATIC_DIR / "fabrika_desktop.js", media_type="application/javascript", headers=_asset_cache_headers(request))
 
 @app.api_route("/lab.js", methods=["GET", "HEAD"])
-async def get_lab_js():
-    return FileResponse(STATIC_DIR / "lab.js", media_type="application/javascript", headers=_NO_CACHE)
+async def get_lab_js(request: Request):
+    return FileResponse(STATIC_DIR / "lab.js", media_type="application/javascript", headers=_asset_cache_headers(request))
 
 @app.api_route("/home_demo.js", methods=["GET", "HEAD"])
-async def get_home_demo_js():
-    return FileResponse(STATIC_DIR / "home_demo.js", media_type="application/javascript", headers=_NO_CACHE)
+async def get_home_demo_js(request: Request):
+    return FileResponse(STATIC_DIR / "home_demo.js", media_type="application/javascript", headers=_asset_cache_headers(request))
 
 @app.api_route("/admin_portal.js", methods=["GET", "HEAD"])
-async def get_admin_portal_js():
-    return FileResponse(STATIC_DIR / "admin_portal.js", media_type="application/javascript", headers=_NO_CACHE)
+async def get_admin_portal_js(request: Request):
+    return FileResponse(STATIC_DIR / "admin_portal.js", media_type="application/javascript", headers=_asset_cache_headers(request))
 
 @app.api_route("/fabrika_icon.svg", methods=["GET", "HEAD"])
 async def get_icon():
-    return FileResponse(STATIC_DIR / "fabrika_icon.svg", media_type="image/svg+xml")
+    return FileResponse(STATIC_DIR / "fabrika_icon.svg", media_type="image/svg+xml", headers=_LONG_META_CACHE)
 
 @app.api_route("/worker.py", methods=["GET", "HEAD"])
 @app.api_route("/gpu_worker.py", methods=["GET", "HEAD"])
@@ -6993,9 +7025,13 @@ ALLOWED_MEDIA_EXT = {
 }
 
 @app.api_route("/api/media/file", methods=["GET", "HEAD"], dependencies=[Depends(verify_auth)])
-async def get_media_file(path: str, download: Optional[int] = Query(0)):
-    """Path Traversal ve Keyfi Dosya Okuma Açıklarına Karşı %100 Yalıtılmış & Korumalı Medya Sunucu."""
-    from cloud_storage import ensure_local
+async def get_media_file(request: Request, path: str, download: Optional[int] = Query(0)):
+    """Path Traversal ve Keyfi Dosya Okuma Açıklarına Karşı %100 Yalıtılmış & Korumalı Medya Sunucu.
+
+    Cloudflare R2 yapılandırılmışsa ve dosya R2'de mevcutsa kısa ömürlü imzalı URL'ye
+    302 yönlendirme yaparak video/ses/görsel trafiğini Render çıkış kotasından sıfırlar.
+    """
+    import cloud_storage
 
     if not path:
         return JSONResponse(status_code=400, content={"detail": "Dosya yolu parametresi eksik."})
@@ -7009,6 +7045,17 @@ async def get_media_file(path: str, download: Optional[int] = Query(0)):
     if ext not in ALLOWED_MEDIA_EXT:
         return JSONResponse(status_code=415, content={"detail": "Yalnızca doğrulanmış medya formatları desteklenir."})
 
+    media_types = {
+        ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+        ".webp": "image/webp", ".gif": "image/gif", ".mp3": "audio/mpeg",
+        ".ogg": "audio/ogg", ".wav": "audio/wav", ".mp4": "video/mp4",
+        ".webm": "video/webm", ".mov": "video/quicktime", ".pdf": "application/pdf",
+        ".srt": "application/x-subrip; charset=utf-8", ".ass": "text/x-ssa; charset=utf-8",
+    }
+    media_type = media_types.get(ext, "application/octet-stream")
+    safe_disp_name = re.sub(r'["\\\r\n]', "_", file_name)
+    disp = f'attachment; filename="{safe_disp_name}"' if download else "inline"
+
     # Dosyayı yalnızca yalıtılmış storage/media, eski static/media veya video_factory içinde ara (data/ hariç!)
     target = (MEDIA_DIR / file_name).resolve()
     if not target.is_file() and LEGACY_MEDIA_DIR.is_dir():
@@ -7020,9 +7067,45 @@ async def get_media_file(path: str, download: Optional[int] = Query(0)):
             if _aday.is_file():
                 target = _aday.resolve()
                 break
+
+    if target.is_file() and ext == ".mp4" and not _mp4_oynatilabilir(target):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": (
+                    "Bu MP4 dosyası bozuk/yarım kalmış (moov atomu yok) ve oynatılamaz. "
+                    "Videoyu stüdyodan yeniden üretin."
+                )
+            },
+        )
+
+    # Cloudflare R2 doğrudan imzalı yönlendirme (0 bayt Render outbound bandwidth)
+    if (
+        os.environ.get("R2_DIRECT_MEDIA_REDIRECT", "1").strip() != "0"
+        and cloud_storage.is_configured()
+    ):
+        obj_key = f"media/{file_name}"
+        if await run_in_threadpool(lambda: cloud_storage.object_exists(obj_key)):
+            signed = cloud_storage.presigned_url(
+                obj_key,
+                method=request.method.upper(),
+                expires_sec=900,
+                response_content_disposition=disp,
+                response_content_type=media_type,
+            )
+            if signed:
+                return RedirectResponse(
+                    url=signed,
+                    status_code=302,
+                    headers={
+                        "Cache-Control": "private, max-age=300",
+                        "X-Media-Offload": "cloudflare-r2",
+                    },
+                )
+
     if not target.is_file():
         restored = (MEDIA_DIR / file_name).resolve()
-        if restored.is_relative_to(MEDIA_DIR) and await run_in_threadpool(lambda: ensure_local(restored)):
+        if restored.is_relative_to(MEDIA_DIR) and await run_in_threadpool(lambda: cloud_storage.ensure_local(restored)):
             target = restored
 
     _izinli_kokler = (MEDIA_DIR, LEGACY_MEDIA_DIR, (BASE_DIR / "video_factory").resolve())
@@ -7037,19 +7120,14 @@ async def get_media_file(path: str, download: Optional[int] = Query(0)):
                     )
                 },
             )
-        media_types = {
-            ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-            ".webp": "image/webp", ".gif": "image/gif", ".mp3": "audio/mpeg",
-            ".ogg": "audio/ogg", ".wav": "audio/wav", ".mp4": "video/mp4",
-            ".webm": "video/webm", ".mov": "video/quicktime", ".pdf": "application/pdf",
-            ".srt": "application/x-subrip; charset=utf-8", ".ass": "text/x-ssa; charset=utf-8",
-        }
-        safe_disp_name = re.sub(r'["\\\r\n]', "_", file_name)
-        disp = f'attachment; filename="{safe_disp_name}"' if download else "inline"
         return FileResponse(
             target,
-            media_type=media_types.get(ext, "application/octet-stream"),
-            headers={"X-Content-Type-Options": "nosniff", "Content-Disposition": disp}
+            media_type=media_type,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Content-Disposition": disp,
+                "Cache-Control": "private, max-age=3600",
+            },
         )
     return JSONResponse(status_code=404, content={"detail": "Medya dosyası bulunamadı."})
 
